@@ -96,4 +96,147 @@ class PublicationRecoveryTests(unittest.TestCase):
         self.assertIn('evidence changed',self.cli('retry',2,extra=['--step','verify'])['reason'])
         self.assertEqual(json.loads((self.state/'state.json').read_text())['steps']['verify'],state['steps']['verify'])
 
+class PublicationRevalidationTests(unittest.TestCase):
+    """Run the CLI and workers with a read-only simulated Git checkout."""
+
+    def run_scenario(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'repo'
+            repo.mkdir()
+            (repo / 'spec').write_text('Fixture acceptance')
+            common = root / 'git-common'
+            common.mkdir()
+            repaired = root / 'repaired'
+            publication = root / 'publications'
+            allow_retention = root / 'allow-retention'
+            first_head, next_head = 'a' * 40, 'b' * 40
+            head = f"{next_head!r} if {scenario == 'new-head'} and Path({str(repaired)!r}).exists() else {first_head!r}"
+
+            git = root / 'git'
+            git.write_text(f'''#!{sys.executable}
+from pathlib import Path
+import sys
+args = sys.argv[3:]
+if args == ['rev-parse', '--show-toplevel']:
+    print(sys.argv[2])
+elif args == ['rev-parse', '--path-format=absolute', '--git-common-dir']:
+    print({str(common)!r})
+elif args == ['rev-parse', 'HEAD']:
+    print({head})
+elif args == ['rev-parse', 'base^{{commit}}']:
+    print({first_head!r})
+elif args == ['ls-files', '--error-unmatch', 'spec']:
+    print('spec')
+elif args == ['symbolic-ref', '--quiet', 'HEAD']:
+    print('refs/heads/fixture')
+elif args != ['status', '--porcelain', '--untracked-files=all']:
+    sys.exit(f'unexpected Git command: {{args}}')
+''')
+            git.chmod(0o755)
+
+            def command(code):
+                return [sys.executable, '-c', 'from pathlib import Path\n' + code]
+
+            def step(step_id, kind, deps, argv=None):
+                data = dict(id=step_id, kind=kind, deps=deps, ac=['AC-1'])
+                if argv is not None:
+                    data['argv'] = argv
+                return data
+
+            plan = dict(schema=1, repo=str(repo), base_ref='base', spec_files=['spec'],
+                        acceptance=['AC-1'], max_repairs=1,
+                        repair={'argv': command(f'Path({str(repaired)!r}).touch()')}, steps=[
+                step('verify', 'check', [], command('pass')),
+                step('artifact-retention', 'check', ['verify'], command(
+                    f'if Path({str(repaired)!r}).exists() and not Path({str(allow_retention)!r}).exists():\n'
+                    '    raise SystemExit(2)',
+                )),
+                {**step('publish', 'work', ['artifact-retention'], command(
+                    f"with Path({str(publication)!r}).open('a') as output:\n"
+                    f'    print({head}, file=output)',
+                )), 'invalidate_on_change': True},
+                step('github-ci', 'check', ['publish'], command('pass')),
+                step('review', 'review', ['github-ci'], command(
+                    'import json, os\n'
+                    f'fixed = Path({str(repaired)!r}).exists()\n'
+                    "print(json.dumps(dict(candidate_id=os.environ['WORKFLOW_CANDIDATE_ID'], "
+                    "reviewer='fixture', decision='pass' if fixed else 'rework', "
+                    "findings=[] if fixed else ['recheck the candidate'])))",
+                )),
+                step('product', 'human', ['review']),
+            ])
+            plan_path = root / 'plan.json'
+            plan_path.write_text(json.dumps(plan))
+            state_dir = root / 'state'
+            state_path = state_dir / 'state.json'
+
+            def cli(action, expected, *args):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'loop.py'), action, '--plan', str(plan_path),
+                     '--state', str(state_dir), *args],
+                    env={**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH']},
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                return json.loads(result.stdout)
+
+            cli('init', 1)
+            if scenario in ('same-head', 'new-head'):
+                allow_retention.touch()
+            else:
+                self.assertEqual(cli('run', 2).get('step'), 'artifact-retention')
+                state = json.loads(state_path.read_text())
+                original = next(item for item in state['history'] if item.get('step') == 'publish')
+                self.assertEqual(state['steps']['publish']['status'], 'pending')
+                self.assertEqual(publication.read_text().splitlines(), [first_head])
+                if scenario == 'tampered-log':
+                    receipt = json.loads((state_dir / original['receipt']).read_text())
+                    (state_dir / receipt['stdout']).write_text('tampered')
+                elif scenario == 'wrong-step':
+                    replacement = next(item for item in state['history'] if item.get('step') == 'github-ci')
+                    state['steps']['publish']['retained_work'] = replacement
+                    state_path.write_text(json.dumps(state))
+                elif scenario == 'wrong-candidate':
+                    state['steps']['publish']['retained_work']['candidate']['head'] = next_head
+                    state_path.write_text(json.dumps(state))
+                allow_retention.touch()
+                cli('retry', 1, '--step', 'artifact-retention')
+
+            if scenario in ('tampered-log', 'wrong-step', 'wrong-candidate'):
+                self.assertIn('publish', cli('run', 2)['reason'])
+                self.assertEqual(publication.read_text().splitlines(), [first_head])
+                state = json.loads(state_path.read_text())
+                self.assertEqual(state['steps']['github-ci']['status'], 'pending')
+                self.assertEqual(state['steps']['product']['status'], 'pending')
+                return
+
+            self.assertEqual(cli('run', 3)['ready'], ['product'])
+            self.assertEqual(cli('run', 3)['ready'], ['product'])
+            expected_heads = [first_head, next_head] if scenario == 'new-head' else [first_head]
+            self.assertEqual(publication.read_text().splitlines(), expected_heads)
+            state = json.loads(state_path.read_text())
+            for step_id in ('verify', 'artifact-retention', 'github-ci', 'review'):
+                passed = [item for item in state['history']
+                          if item.get('step') == step_id and item.get('status') == 'passed']
+                self.assertEqual(len(passed), 1 if step_id == 'review' else 2)
+            published = [item for item in state['history'] if item.get('step') == 'publish']
+            self.assertEqual(len(published), len(expected_heads))
+            self.assertEqual(state['steps']['publish']['run_id'], published[-1]['run_id'])
+
+    def test_same_head_retains_publication_after_upstream_revalidation(self):
+        self.run_scenario('same-head')
+
+    def test_resume_after_upstream_environment_failure_reuses_publication(self):
+        self.run_scenario('resume')
+
+    def test_invalid_retained_publication_blocks_downstream(self):
+        for scenario in ('tampered-log', 'wrong-step', 'wrong-candidate'):
+            with self.subTest(scenario=scenario):
+                self.run_scenario(scenario)
+
+    def test_new_head_runs_publication_again_after_revalidation(self):
+        self.run_scenario('new-head')
+
+
 if __name__=='__main__':unittest.main()

@@ -860,7 +860,7 @@ class App extends React.Component<AppProps, AppState> {
   /** offsets of `elementRenderOverrides`; keeps its identity while they don't change */
   private elementRenderOffsets: ElementRenderOffsets = new Map();
   private renderOverridesUpdatePending = false;
-  private pendingDraftAppState: Partial<
+  private pendingActionAppState: Partial<
     Pick<AppState, keyof ObservedAppState>
   > | null = null;
 
@@ -3230,18 +3230,21 @@ class App extends React.Component<AppProps, AppState> {
   // Action results can spread their input state, including values written
   // earlier in the React batch. History baselines are owned by Store.
   private getActionAppState = (): AppState =>
-    this.pendingDraftAppState
-      ? { ...this.state, ...this.pendingDraftAppState }
+    this.pendingActionAppState
+      ? { ...this.state, ...this.pendingActionAppState }
       : this.state;
 
-  private trackDraftAppState(appState: Partial<AppState>) {
+  private trackActionAppState(appState?: Partial<AppState> | null) {
     const current = this.getActionAppState();
+    const updates: Partial<ObservedAppState> = {};
+    if (!appState) {
+      return { current, updates };
+    }
     const state = { ...current, ...appState };
     const observed = getObservedAppState(state);
-    const updates: Partial<ObservedAppState> = {};
     for (const key of Object.keys(observed) as (keyof ObservedAppState)[]) {
       if (Object.prototype.hasOwnProperty.call(appState, key)) {
-        Object.assign((this.pendingDraftAppState ??= {}), {
+        Object.assign((this.pendingActionAppState ??= {}), {
           [key]: state[key],
         });
         const value = observed[key];
@@ -3254,14 +3257,13 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   private scheduleDraftSceneUpdate(
-    appState: Partial<AppState>,
+    { current, updates }: ReturnType<App["trackActionAppState"]>,
     action?: CaptureUpdateActionType,
     elements?: SceneData["elements"],
     hostOwnsLabel = false,
   ) {
     const draft = this.text.newShapeLabelDraft;
     const labelId = hostOwnsLabel ? undefined : draft?.labelId;
-    const { current, updates } = this.trackDraftAppState(appState);
     let change: StoreChange = { elements: {}, appState: {} };
     let capturesLabelRevision = false;
     const elementPatches = new Map<
@@ -3552,22 +3554,26 @@ class App extends React.Component<AppProps, AppState> {
     const committedLabel = labelId
       ? committed?.elements.get(labelId)
       : undefined;
-    // A canvas capture includes the latest host revision of a published label.
-    if (labelId && projected.has(labelId)) {
+    // A canvas capture includes the latest host revision, including the first
+    // publication of a new label and its binding to the container.
+    const liveLabel = labelId ? projected.get(labelId) : undefined;
+    if (labelId && liveLabel) {
       const hostLabel = draft.hostLabel;
       if (
+        committed &&
         hostLabel &&
-        committedLabel &&
-        !committedLabel.isDeleted &&
-        hasElementContentChange(committedLabel, hostLabel)
+        !liveLabel.isDeleted &&
+        (!committedLabel || hasElementContentChange(committedLabel, hostLabel))
       ) {
-        const live = projected.get(labelId)!;
         projected.set(
           labelId,
           newElementWith(
-            { ...hostLabel, index: live.index },
+            { ...hostLabel, index: liveLabel.index },
             {
-              version: Math.max(committedLabel.version + 1, hostLabel.version),
+              version: Math.max(
+                (committedLabel?.version ?? 0) + 1,
+                hostLabel.version,
+              ),
             },
             true,
           ),
@@ -3578,6 +3584,7 @@ class App extends React.Component<AppProps, AppState> {
         projected.delete(labelId);
       }
     }
+    const capturedLabel = labelId ? projected.get(labelId) : undefined;
     for (const [id, live] of projected) {
       if (id === draft.labelId) {
         continue;
@@ -3586,11 +3593,15 @@ class App extends React.Component<AppProps, AppState> {
       const bindings = (host ?? live).boundElements;
       const filtered = bindings?.filter((binding) => binding.id !== labelId);
       const previous = committed?.elements.get(id);
-      const committedBinding =
-        committedLabel && !committedLabel.isDeleted
-          ? previous?.boundElements?.find((binding) => binding.id === labelId)
+      const labelBinding =
+        capturedLabel &&
+        !capturedLabel.isDeleted &&
+        isTextElement(capturedLabel) &&
+        capturedLabel.containerId === id &&
+        !live.isDeleted
+          ? { id: capturedLabel.id, type: "text" as const }
           : undefined;
-      if (!host && filtered?.length === bindings?.length) {
+      if (!host && !labelBinding && filtered?.length === bindings?.length) {
         continue;
       }
 
@@ -3599,8 +3610,8 @@ class App extends React.Component<AppProps, AppState> {
       const element = {
         ...live,
         ...host?.layout,
-        boundElements: committedBinding
-          ? [...(filtered ?? []), committedBinding]
+        boundElements: labelBinding
+          ? [...(filtered ?? []), labelBinding]
           : filtered?.length === bindings?.length
           ? bindings
           : filtered?.length
@@ -3638,7 +3649,6 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    this.pendingDraftAppState = null;
     this.setState({ editingTextElement: null, newElement: null });
     const label = draft.labelId
       ? this.scene.getNonDeletedElement(draft.labelId)
@@ -3712,7 +3722,11 @@ class App extends React.Component<AppProps, AppState> {
       if (draft) {
         const projected = previous.map((element) => ({ ...element }));
         syncInvalidIndices([...projected, ...actionResult.elements]);
-        this.scheduleDraftSceneUpdate({}, CaptureUpdateAction.NEVER, projected);
+        this.scheduleDraftSceneUpdate(
+          this.trackActionAppState(),
+          CaptureUpdateAction.NEVER,
+          projected,
+        );
         this.text.discardNewShapeLabel();
       } else {
         syncInvalidIndices([...previous, ...actionResult.elements]);
@@ -3743,7 +3757,7 @@ class App extends React.Component<AppProps, AppState> {
           : null;
     }
 
-    if ((draft || this.pendingDraftAppState) && actionResult.appState) {
+    if (actionResult.appState && (draft || this.pendingActionAppState)) {
       const state = this.getActionAppState();
       const current = getObservedAppState(state);
       const next = getObservedAppState({
@@ -3759,8 +3773,18 @@ class App extends React.Component<AppProps, AppState> {
           delete actionAppState[key];
         }
       }
-      this.trackDraftAppState(actionAppState);
     }
+    if (
+      actionAppState.name == null &&
+      Object.prototype.hasOwnProperty.call(actionAppState, "name")
+    ) {
+      // The state updater preserves the previous name in this case.
+      actionAppState = { ...actionAppState };
+      delete actionAppState.name;
+    }
+    this.trackActionAppState(
+      actionResult.appState ? actionAppState : undefined,
+    );
 
     // Leave text property edits in the draft until the label is submitted.
     const deferCapture =
@@ -4173,7 +4197,7 @@ class App extends React.Component<AppProps, AppState> {
   private resetScene = withBatchedUpdates(
     (opts?: { resetLoadingState: boolean }) => {
       this.text.discardNewShapeLabel();
-      this.pendingDraftAppState = null;
+      this.pendingActionAppState = null;
       this.elementRenderOverrides = new Map();
       this.elementRenderOffsets = new Map();
       this.scene.replaceAllElements([]);
@@ -4926,7 +4950,7 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    this.pendingDraftAppState = null;
+    this.pendingActionAppState = null;
 
     // must be updated *before* state change listeners are triggered below
     if (!this._initialized && !this.state.isLoading) {
@@ -5708,9 +5732,10 @@ class App extends React.Component<AppProps, AppState> {
               })
           : incoming;
 
-      if (this.pendingDraftAppState || this.text.newShapeLabelDraft) {
+      const pendingAppState = this.trackActionAppState(appState);
+      if (this.text.newShapeLabelDraft) {
         this.scheduleDraftSceneUpdate(
-          appState ?? {},
+          pendingAppState,
           captureUpdate,
           elements,
           disposition === "preserve" || disposition === "detach",
@@ -5798,11 +5823,10 @@ class App extends React.Component<AppProps, AppState> {
   ) => {
     const draft = this.text.newShapeLabelDraft;
     const draftElement = draft?.elements.get(element.id);
-    const hostLabel =
-      draft?.hostLabel?.id === element.id ? draft.hostLabel : undefined;
+    const isDraftLabel = draft?.labelId === element.id;
     const live = this.scene.getElement(element.id);
     const before =
-      live === element && (draftElement || hostLabel)
+      live === element && (draftElement || isDraftLabel)
         ? deepCopyElement(live)
         : undefined;
     this.scene.mutateElement(element, updates, {
@@ -5835,8 +5859,14 @@ class App extends React.Component<AppProps, AppState> {
           ),
         });
       }
-      if (hostLabel && isTextElement(before) && isTextElement(live)) {
-        const revision = { ...hostLabel };
+      if (
+        isDraftLabel &&
+        isTextElement(before) &&
+        isTextElement(live) &&
+        !live.isDeleted &&
+        hasElementContentChange(before, live)
+      ) {
+        const revision = { ...(draft.hostLabel ?? before) };
         for (const key of Delta.getDifferences<ExcalidrawTextElement>(
           before,
           live,

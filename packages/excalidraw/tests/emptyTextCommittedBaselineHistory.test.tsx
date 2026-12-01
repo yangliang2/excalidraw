@@ -246,6 +246,40 @@ describe("label draft transaction boundaries", () => {
 
   const startLabel = () => new Pointer("mouse").doubleClickAt(300, 300);
 
+  it.each([false, true])(
+    "reverses a background change queued before draft start (subscriber: %s)",
+    async (subscribe) => {
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={subscribe ? vi.fn() : undefined}
+        />,
+      );
+      const container = drawLargeRectangle();
+      const original = h.state.viewBackgroundColor;
+      const depth = h.history.undoStack.length;
+
+      act(() => {
+        setBackground(red, CaptureUpdateAction.NEVER);
+        startLabel();
+        h.app.actionManager.executeAction(
+          actionChangeViewBackgroundColor,
+          "api",
+          { viewBackgroundColor: original },
+        );
+      });
+      expect(h.state.viewBackgroundColor).toBe(original);
+      expect(h.store.snapshot.appState.viewBackgroundColor).toBe(original);
+      Keyboard.exitTextEditor(await getTextEditor());
+      expect(h.history.undoStack).toHaveLength(depth + 1);
+      Keyboard.undo();
+      expect(h.state.viewBackgroundColor).toBe(red);
+      expect(h.app.scene.getNonDeletedElement(container.id)).not.toBeNull();
+      Keyboard.redo();
+      expect(h.state.viewBackgroundColor).toBe(original);
+    },
+  );
+
   it.each([
     { captureUpdate: CaptureUpdateAction.NEVER, sequence: "separate" },
     { captureUpdate: CaptureUpdateAction.IMMEDIATELY, sequence: "separate" },
@@ -1632,6 +1666,70 @@ describe("host revisions captured by a canvas action during label editing", () =
     h.app.actionManager.executeAction(actionChangeViewBackgroundColor, "api", {
       viewBackgroundColor: red,
     });
+
+  it.each([false, true])(
+    "captures the first public label mutation with the canvas (subscriber: %s)",
+    async (subscribe) => {
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={subscribe ? onIncrement : undefined}
+        />,
+      );
+      const { container, editor } = await openEmptyLabel();
+      const label = h.app.scene.getNonDeletedElement(
+        h.state.editingTextElement!.id,
+      );
+      if (label?.type !== "text") {
+        throw new Error("Missing draft label");
+      }
+      const binding = { id: label.id, type: "text" } as const;
+      const previous = h.store.snapshot;
+      const depth = h.history.undoStack.length;
+      onIncrement.mockClear();
+      const hostText = "First host revision";
+      act(() =>
+        h.app.mutateElement(label, { originalText: hostText, text: hostText }),
+      );
+      expect(h.store.snapshot.elements.has(label.id)).toBe(false);
+      act(changeBackground);
+
+      const expectHostLabel = (snapshot: typeof previous) => {
+        expect(snapshot.elements.get(label.id)).toMatchObject({
+          isDeleted: false,
+          originalText: hostText,
+          containerId: container.id,
+        });
+        expect(snapshot.elements.get(container.id)?.boundElements).toEqual([
+          binding,
+        ]);
+      };
+      expectHostLabel(h.store.snapshot);
+      if (subscribe) {
+        const [increment] = onIncrement.mock.calls
+          .map(([item]) => item)
+          .filter(StoreIncrement.isDurable);
+        expectHostLabel(previous.applyChange(increment.change));
+      }
+
+      const localText = "Local input";
+      updateTextEditor(editor, localText);
+      Keyboard.exitTextEditor(editor);
+      expect(h.history.undoStack).toHaveLength(depth + 2);
+      Keyboard.undo();
+      expectHostLabel(h.store.snapshot);
+      expect(h.app.scene.getNonDeletedElement(label.id)).toMatchObject({
+        originalText: hostText,
+      });
+      expect(h.state.viewBackgroundColor).toBe(red);
+      Keyboard.redo();
+      expect(h.app.scene.getNonDeletedElement(label.id)).toMatchObject({
+        originalText: localText,
+        containerId: container.id,
+      });
+    },
+  );
 
   it.each([
     { hostText: "", sameBatch: false, subscribe: false },

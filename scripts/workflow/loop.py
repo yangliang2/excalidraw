@@ -241,11 +241,21 @@ def finish(p, state, folder):
                              'reason': 'budget control failed; inspect receipt before retry', 'run_id': r['run_id']}
     elif kind == 'repair':
         if outcome == 'passed':
-            invalidate(p, state, replay_work=False)  # recheck same-SHA repairs without replaying successful work
+            invalidate(p, state, replay_work=False)
             for value in state['steps'].values():
                 if value['status'] == 'failed':
                     value.clear()
                     value['status'] = 'pending'
+            for work in p['steps']:
+                key = work['id']
+                prior = state['steps'][key]
+                # A new candidate already invalidated replayable work above.
+                # For the same candidate, wait for its checks without losing
+                # the receipt for the completed external action.
+                if (work['kind'] == 'work' and work.get('invalidate_on_change')
+                        and prior['status'] == 'passed'
+                        and dependency_problem(p, state, folder, key)):
+                    state['steps'][key] = {'status': 'pending', 'retained_work': prior}
         else:
             state['halt'] = {'status': 'environment-error' if outcome == 'environment-error' else 'awaiting-human',
                              'reason': 'repair failed; diagnose before another attempt', 'run_id': r['run_id']}
@@ -443,7 +453,23 @@ def run(p, state, folder, lock_fd):
                 return {'status': 'awaiting-human', 'reason': 'repair budget exhausted', 'failed': result['failed']}
             step = {'argv': p['repair']['argv'], 'timeout': p['repair'].get('timeout', 300), 'id': '__repair__', 'kind': 'repair'}
         elif result.get('ready') and result['status'] == 'rework':
-            step = next(s for s in p['steps'] if s['id'] == result['ready'][0])
+            key = result['ready'][0]
+            step = next(s for s in p['steps'] if s['id'] == key)
+            pending = state['steps'][key]
+            if 'retained_work' in pending:
+                prior = pending['retained_work']
+                try:
+                    if (step['kind'] != 'work' or not step.get('invalidate_on_change')
+                            or prior.get('status') != 'passed'
+                            or prior.get('candidate') != state['candidate']):
+                        raise ValueError('receipt is not for completed work on this candidate')
+                    verify_record(prior, folder, key)
+                except (ValueError, KeyError, OSError, TypeError) as exc:
+                    return {'status': 'environment-error',
+                            'reason': f'invalid retained work evidence for {key}: {exc}'}
+                state['steps'][key] = prior
+                save(folder/'state.json', state)
+                continue
         else:
             return result
         unresolved = execute(p, state, folder, step, lock_fd)

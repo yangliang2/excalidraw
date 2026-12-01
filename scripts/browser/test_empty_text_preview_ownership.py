@@ -31,6 +31,10 @@ export function resolve(specifier, context, nextResolve) {
 
 export async function build() {
   const fault = process.env.SIMULATED_BUILD_FAULT;
+  const code = fault === 'cause' ? 'ENOSPC' : fault;
+  if (code === 'ENOSPC' || code === 'EDQUOT') {
+    console.error(JSON.stringify({ fixture: 'vite-build', operation: fault, code }));
+  }
   const resourceError = (code) => Object.assign(new Error('simulated write failure'), { code });
   switch (fault) {
     case 'ENOSPC':
@@ -163,6 +167,21 @@ def run_fixture_command(operation, command, **kwargs):
         raise ProtocolEnvironmentError(
             f'{operation}: terminated by signal {-result.returncode}',
         )
+    return result
+
+
+def run_build_fixture(operation, command, *, expected_fault, **kwargs):
+    result = run_fixture_command(operation, command, **kwargs)
+    if result.returncode == 2:
+        for line in result.stderr.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if expected_fault is not None and event == expected_fault:
+                break
+        else:
+            raise ProtocolEnvironmentError(f'{operation}: {result.stderr.strip()}')
     return result
 
 
@@ -350,6 +369,7 @@ const original = fsExtra[operation];
 
 fsExtra[operation] = async function (destination, ...args) {
   if (String(destination).includes('empty-text-production-')) {
+    console.error(JSON.stringify({ fixture: 'workbox-build', operation, code }));
     throw Object.assign(new Error('simulated Workbox output failure'), { code });
   }
   return original.call(this, destination, ...args);
@@ -359,9 +379,10 @@ fsExtra[operation] = async function (destination, ...args) {
                 for code in ('ENOSPC', 'EDQUOT'):
                     with self.subTest(simulated_workbox_operation=operation, code=code):
                         artifacts = fixture / f'{operation}-{code}'
-                        result = run_fixture_command(
+                        result = run_build_fixture(
                             'run production checker against locked Workbox',
                             [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                            expected_fault=dict(fixture='workbox-build', operation=operation, code=code),
                             env={
                                 **os.environ, 'NODE_OPTIONS': f'--require="{preload}"',
                                 'ARTIFACT_DIR': str(artifacts),
@@ -418,12 +439,14 @@ import('vite').then(({ build }) => build()).catch((error) => {
             environment_call('make Vite CLI fixture executable', cli.chmod, 0o755)
 
             loader_option = f'--experimental-loader="{loader.as_uri()}"'
-            for fault, expected_exit in (('ENOSPC', 2), ('EDQUOT', 2), ('cause', 2), ('syntax', 1)):
+            for fault, code in (('ENOSPC', 'ENOSPC'), ('EDQUOT', 'EDQUOT'),
+                                ('cause', 'ENOSPC'), ('syntax', None)):
                 with self.subTest(simulated_build_fault=fault):
                     artifacts = repo / fault
-                    result = run_fixture_command(
+                    result = run_build_fixture(
                         'run production check with simulated Vite build failure',
                         [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                        expected_fault=dict(fixture='vite-build', operation=fault, code=code) if code else None,
                         env={
                             **os.environ,
                             'NODE_OPTIONS': loader_option,
@@ -434,7 +457,7 @@ import('vite').then(({ build }) => build()).catch((error) => {
                     )
                     self.assertIn('simulated', result.stderr)
                     self.assertFalse((artifacts / 'server.log').exists())
-                    self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 2 if code else 1, result.stdout + result.stderr)
 
 
 class BrowserFailureTests(unittest.TestCase):
@@ -488,6 +511,58 @@ class BrowserFailureTests(unittest.TestCase):
 
 
 class ProtocolClassificationTests(unittest.TestCase):
+    def test_production_artifact_directory_failure_is_environment_through_discovery(self):
+        run = subprocess.run
+        inject_failure = """
+import errno
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+mkdir = Path.mkdir
+
+def fail_artifact_directory(path, *args, **kwargs):
+    if path == Path(os.environ['ARTIFACT_DIR']).resolve():
+        raise OSError(getattr(errno, sys.argv[2]), 'simulated artifact directory failure')
+    return mkdir(path, *args, **kwargs)
+
+with patch.object(Path, 'mkdir', fail_artifact_directory), patch.object(
+    subprocess, 'run', side_effect=AssertionError('Node must not start'),
+):
+    runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        build_cases = (
+            ('test_locked_workbox_preserves_simulated_output_failures', 'SIMULATED_WORKBOX_CODE'),
+            ('test_production_check_preserves_typed_build_resource_failures', 'SIMULATED_BUILD_FAULT'),
+        )
+
+        for test, fixture_key in build_cases:
+            for code in ('ENOSPC', 'EDQUOT'):
+                with self.subTest(test=test, code=code):
+                    injected_results = []
+
+                    def run_with_fault(command, **kwargs):
+                        if kwargs.get('env', {}).get(fixture_key) != code:
+                            return run(command, **kwargs)
+                        result = run([sys.executable, '-c', inject_failure, command[1], code], **kwargs)
+                        injected_results.append(result)
+                        return result
+
+                    with patch.object(unittest.TestLoader, 'testNamePatterns', [f'*.{test}']), \
+                            patch.object(subprocess, 'run', side_effect=run_with_fault), \
+                            redirect_stderr(io.StringIO()) as log:
+                        status = run_protocol_tests()
+                    self.assertIn('Ran 1 test', log.getvalue())
+                    self.assertTrue(injected_results)
+                    for result in injected_results:
+                        self.assertEqual(result.returncode, 2)
+                        self.assertIn('simulated artifact directory failure', result.stderr)
+                        self.assertNotIn('Node must not start', result.stderr)
+                    self.assertEqual(status, 2, log.getvalue())
+
     def test_locked_workbox_fixture_resource_failures_exit_two_through_discovery(self):
         mkdir = Path.mkdir
         cleanup = tempfile.TemporaryDirectory.cleanup

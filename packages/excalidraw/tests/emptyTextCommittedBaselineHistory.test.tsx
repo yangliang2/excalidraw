@@ -1,21 +1,191 @@
+import { MIME_TYPES } from "@excalidraw/common";
 import {
   CaptureUpdateAction,
+  StoreDelta,
   StoreIncrement,
   newElementWith,
   type CaptureUpdateActionType,
 } from "@excalidraw/element";
 
 import { actionChangeViewBackgroundColor } from "../actions/actionCanvas";
+import { actionLoadScene } from "../actions/actionExport";
+import * as filesystem from "../data/filesystem";
+import { serializeAsJSON } from "../data/json";
 import { Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
 import { Keyboard, Pointer, UI } from "./helpers/ui";
 import { getTextEditor, updateTextEditor } from "./queries/dom";
-import { act, render } from "./test-utils";
+import { act, fireEvent, GlobalTestState, render, waitFor } from "./test-utils";
 
 const { h } = window;
 const red = "#ff0000";
 const blue = "#0000ff";
+
+const dropScene = (file: File) => {
+  const canvas = GlobalTestState.interactiveCanvas;
+  const event = new h.app.ownerWindow.MouseEvent("drop", { bubbles: true });
+  Object.defineProperty(event, "dataTransfer", {
+    value: {
+      types: ["Files"],
+      files: [file],
+      items: [{ kind: "file", type: file.type, getAsFile: () => file }],
+    },
+  });
+  fireEvent(canvas, event);
+};
+
+describe.each(["drop", "Open File"] as const)(
+  "scene replacement via %s",
+  (entry) => {
+    it.each([false, true])(
+      "commits before the first Undo after a scene update (nonempty=%s)",
+      async (nonempty) => {
+        const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+        await render(
+          <Excalidraw
+            handleKeyboardGlobally
+            onIncrement={nonempty ? onIncrement : undefined}
+          />,
+        );
+        const { editor, expectScene, originalColor } = await openEmptyLabel(10);
+        if (nonempty) {
+          updateTextEditor(editor, "Uncommitted label");
+        }
+        const labelId = h.state.editingTextElement!.id;
+        const before = h.store.snapshot;
+        const beforeAppState = h.state;
+        const undoDepth = h.history.undoStack.length;
+        onIncrement.mockClear();
+        const ellipse = API.createElement({ type: "ellipse", id: "loaded" });
+        const file = new h.app.ownerWindow.File(
+          [
+            serializeAsJSON(
+              [ellipse],
+              { ...h.state, viewBackgroundColor: red },
+              {},
+              "local",
+            ),
+          ],
+          "scene.excalidraw",
+          { type: MIME_TYPES.json },
+        );
+
+        const firstUpdate = new Promise<{
+          editing: string | null;
+          connected: boolean;
+          committed: string[];
+          depth: number;
+          increments: StoreIncrement[];
+        }>((resolve) => {
+          const unsubscribe = h.app.scene.onUpdate(() => {
+            if (!h.app.scene.getNonDeletedElement(ellipse.id)) {
+              return;
+            }
+            unsubscribe();
+            h.app.ownerWindow.queueMicrotask(() => {
+              const observation = {
+                editing: h.state.editingTextElement?.id ?? null,
+                connected: editor.isConnected,
+                committed: [...h.store.snapshot.elements.values()]
+                  .filter((el) => !el.isDeleted)
+                  .map((el) => el.id),
+                depth: h.history.undoStack.length,
+                increments: onIncrement.mock.calls.map(
+                  ([increment]) => increment,
+                ),
+              };
+              Keyboard.undo();
+              resolve(observation);
+            });
+          });
+        });
+
+        await act(async () => {
+          if (entry === "drop") {
+            dropScene(file);
+          } else {
+            vi.spyOn(filesystem, "fileOpen").mockResolvedValueOnce(file);
+            h.app.actionManager.executeAction(actionLoadScene, "api");
+          }
+          await firstUpdate;
+        });
+        const observation = await firstUpdate;
+        expect(observation).toMatchObject({
+          editing: null,
+          connected: false,
+          committed: [ellipse.id],
+          depth: undoDepth + 1,
+        });
+        if (nonempty) {
+          const durable = observation.increments.filter(
+            StoreIncrement.isDurable,
+          );
+          expect(durable).toHaveLength(1);
+          expect(durable[0].change.elements[labelId]).toBeUndefined();
+          const [elements, state] = StoreDelta.applyTo(
+            durable[0].delta,
+            before.elements,
+            beforeAppState,
+          );
+          const live = [...elements.values()].filter((el) => !el.isDeleted);
+          expect(live.map((el) => el.id)).toEqual([ellipse.id]);
+          expect(live[0].boundElements ?? []).toEqual([]);
+          expect(state.viewBackgroundColor).toBe(red);
+        }
+        expect(before.elements.get(labelId)).toBeUndefined();
+        expectScene(originalColor);
+        Keyboard.redo();
+        expect(h.app.scene.getNonDeletedElements().map((el) => el.id)).toEqual([
+          ellipse.id,
+        ]);
+        expect(h.state.viewBackgroundColor).toBe(red);
+      },
+    );
+  },
+);
+
+it.each(["invalid drop", "cancelled Open File"] as const)(
+  "preserves the draft and history after %s",
+  async (entry) => {
+    await render(<Excalidraw handleKeyboardGlobally />);
+    const { editor } = await openEmptyLabel(10);
+    updateTextEditor(editor, "Draft label");
+    const labelId = h.state.editingTextElement!.id;
+    const previous = h.store.snapshot;
+    const undoDepth = h.history.undoStack.length;
+    if (entry === "invalid drop") {
+      dropScene(
+        new h.app.ownerWindow.File(
+          ["invalid scene data"],
+          "invalid.excalidraw",
+          {
+            type: MIME_TYPES.json,
+          },
+        ),
+      );
+      await waitFor(() => expect(h.state.errorMessage).toBeTruthy());
+    } else {
+      const abort = new h.app.ownerWindow.DOMException(
+        "Cancelled",
+        "AbortError",
+      );
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        vi.spyOn(filesystem, "fileOpen").mockRejectedValueOnce(abort);
+        h.app.actionManager.executeAction(actionLoadScene, "api");
+        await waitFor(() => expect(warn).toHaveBeenCalledWith(abort));
+      } finally {
+        warn.mockRestore();
+      }
+    }
+    expect(editor.isConnected).toBe(true);
+    expect(editor.value).toBe("Draft label");
+    expect(h.state.editingTextElement?.id).toBe(labelId);
+    expect(h.store.snapshot.elements).toBe(previous.elements);
+    expect(h.history.undoStack).toHaveLength(undoDepth);
+  },
+);
 
 const setBackground = (
   viewBackgroundColor: string,

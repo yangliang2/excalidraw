@@ -80,7 +80,67 @@ def verify_record(record, folder, step_id=None):
     return receipt
 
 
-def verify_review_resolution(record, folder, step_id):
+def verify_test_rechecks(source, blockers, history, folder, *, steps=None):
+    """Resolve findings against receipt-covered Vitest results from registered checks.
+
+    The original report can bind each finding to a regression_tests entry
+    containing its configured step and test name. An imported pass supplies
+    rechecks keyed by failed run and finding, each naming a check run and its
+    result artifact. Other findings require the configured independent review.
+    """
+    rechecks = source.get('rechecks')
+    if not isinstance(rechecks, dict) or set(rechecks) != set(blockers):
+        raise ValueError('external review closure requires a fresh run-backed recheck for every blocker')
+
+    runs = {item['run_id']: (position, item) for position, item in enumerate(history)
+            if 'run_id' in item and 'step' in item}
+    for failed_run, recheck in rechecks.items():
+        original = blockers[failed_run]
+        receipt = verify_record(original, folder, original['step'])
+        report = json.loads((folder / receipt['stdout']).read_bytes())
+        findings = report['findings']
+        tests = report.get('regression_tests', {})
+        if (not findings or not all(isinstance(finding, str) for finding in findings)
+                or not isinstance(tests, dict) or not isinstance(recheck, dict)
+                or set(findings) != set(recheck) or not set(findings) <= set(tests)):
+            raise ValueError('findings without a bound regression test require independent review')
+        for finding, proof in recheck.items():
+            expected = tests[finding]
+            if (not isinstance(expected, dict)
+                    or not all(isinstance(expected.get(key), str) and expected[key] for key in ('step', 'test'))
+                    or not isinstance(proof, dict)
+                    or not all(isinstance(proof.get(key), str) and proof[key] for key in ('run_id', 'artifact'))):
+                raise ValueError('invalid recheck binding for: ' + finding)
+            check_run, artifact = proof['run_id'], proof['artifact']
+            position, check = runs.get(check_run, (-1, {}))
+            if (position <= runs[failed_run][0] or check.get('status') != 'passed'
+                    or check.get('candidate') != original['candidate']
+                    or check.get('step') != expected['step'] or check.get('external_review_sha256')):
+                raise ValueError('recheck must be a newer passed run of the bound check for this candidate')
+            check_receipt = verify_record(check, folder, expected['step'])
+            request_path = (folder / check['receipt']).with_name('request.json')
+            request = json.loads(verified(request_path, check_receipt['request_sha256']))
+            step = request['step']
+            if step.get('kind') != 'check' or (steps is not None and step != steps.get(expected['step'])):
+                raise ValueError('recheck was not executed by the configured check')
+            result_path = folder / artifact
+            attachments = check_receipt.get('attachments', {})
+            if (artifact not in attachments or not result_path.resolve().is_relative_to(
+                    (folder / 'runs' / check_run / 'artifacts').resolve())):
+                raise ValueError('recheck result is not an artifact of the bound check run')
+            result = json.loads(verified(result_path, attachments[artifact]))
+            try:
+                matches = [test['status'] for suite in result['testResults']
+                           for test in suite['assertionResults'] if test['fullName'] == expected['test']]
+                passed = result['success'] is True and matches == ['passed']
+            except (KeyError, TypeError) as exc:
+                raise ValueError('invalid Vitest result in recheck evidence') from exc
+            if not passed:
+                raise ValueError('recheck did not pass the regression test for: ' + finding)
+    return rechecks
+
+
+def verify_review_resolution(record, folder, step_id, blockers, history):
     if 'decision_source' in record:
         source = json.loads(verified(record['decision_source'], record['source_sha256']))
         if (source.get('step') != step_id or source.get('candidate_id') != record['candidate']['id']
@@ -92,12 +152,17 @@ def verify_review_resolution(record, folder, step_id):
     if record.get('external_review_sha256'):
         manifest = path.parent / 'artifacts' / 'source.json'
         source = json.loads(verified(manifest, record['external_review_sha256']))
-    elif record.get('rerun_resolution'):
-        request = json.loads(path.with_name('request.json').read_text())
+        closed = {run: blockers[run] for run in record['supersedes']}
+        if verify_test_rechecks(source, closed, history, folder) != record['rechecks']:
+            raise ValueError('review rechecks differ from the recorded evidence')
+    else:
+        request_path = path.with_name('request.json')
+        request = json.loads(verified(request_path, receipt['request_sha256'])
+                             if 'request_sha256' in receipt else request_path.read_bytes())
         if request.get('unresolved_review_runs') != record['supersedes']:
             raise ValueError('review rerun did not cover the earlier failures')
-        return
-    else:
+        if record.get('rerun_resolution'):
+            return
         source = json.loads((folder / receipt['stdout']).read_text())
     if (source.get('supersedes') != record['supersedes']
             or source.get('resolution') != record['resolution']):
@@ -106,19 +171,29 @@ def verify_review_resolution(record, folder, step_id):
 
 def review_blockers(state, folder, step_id):
     blockers = {}
-    for record in state['history']:
+    for position, record in enumerate(state['history']):
         if record.get('step') != step_id or record.get('candidate') != state['candidate']:
             continue
         if record.get('status') in ('failed', 'awaiting-human', 'rejected') and record.get('review'):
             blockers[record['run_id']] = record
         elif record.get('status') == 'passed' and record.get('supersedes'):
-            verify_review_resolution(record, folder, step_id)
+            if record.get('external_review_sha256'):
+                # Old or unreadable closure evidence cannot retire a blocker.
+                # Keep the failure available to the next configured review.
+                if not record.get('rechecks'):
+                    continue
+                try:
+                    verify_review_resolution(record, folder, step_id, blockers, state['history'][:position])
+                except (ValueError, KeyError, OSError, TypeError):
+                    continue
+            else:
+                verify_review_resolution(record, folder, step_id, blockers, state['history'][:position])
             for run_id in record['supersedes']:
                 blockers.pop(run_id, None)
     return blockers
 
 
-def validate_review_closure(state, folder, step_id, source):
+def validate_review_closure(state, folder, step_id, source, *, plan=None):
     blockers = review_blockers(state, folder, step_id)
     supersedes = source.get('supersedes', [])
     resolution = source.get('resolution')
@@ -128,7 +203,23 @@ def validate_review_closure(state, folder, step_id, source):
         raise ValueError('existing blockers require explicit bound resolution and matching run IDs')
     for record in blockers.values():
         verify_record(record, folder)
-    return {'supersedes': supersedes, 'resolution': resolution} if blockers else {}
+    if not blockers:
+        return {}
+    closure = {'supersedes': supersedes, 'resolution': resolution}
+    if plan is not None:
+        steps = {step['id']: step for step in plan['steps']}
+        closure['rechecks'] = verify_test_rechecks(source, blockers, state['history'], folder, steps=steps)
+    elif state.get('running'):
+        # A configured reviewer receives the outstanding run IDs in its own
+        # execution request and reports its rechecks in the resolution.
+        run = folder / 'runs' / state['running']['run_id']
+        receipt = json.loads((run / 'result.json').read_bytes())
+        request_path = run / 'request.json'
+        request = json.loads(verified(request_path, receipt['request_sha256'])
+                             if 'request_sha256' in receipt else request_path.read_bytes())
+        if request.get('unresolved_review_runs') != supersedes:
+            raise ValueError('configured review was not asked to recheck the earlier failures')
+    return closure
 
 
 def dependency_problem(plan, state, folder, step_id):
@@ -185,7 +276,7 @@ def import_review(plan, state, folder, step_id, source):
         problem = dependency_problem(plan, state, folder, step_id)
         if problem:
             raise ValueError(problem)
-        closure = validate_review_closure(state, folder, step_id, manifest)
+        closure = validate_review_closure(state, folder, step_id, manifest, plan=plan)
     elif manifest.get('supersedes'):
         raise ValueError('only a passed review can resolve a blocker')
     evidence = manifest.get('evidence')

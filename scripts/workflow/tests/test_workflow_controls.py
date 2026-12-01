@@ -65,8 +65,11 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(self.state['steps']['review']['status'], 'failed')
         self.data.update(supersedes=[old_run], resolution='Explicit fixture closure with new verification evidence')
         self.source.write_text(json.dumps(self.data))
-        import_review(self.plan, self.state, self.folder, 'review', self.source)
-        self.assertEqual(self.state['steps']['review']['status'], 'passed')
+        # The original evidence is still valid evidence of failure.
+        before = json.loads(json.dumps(self.state))
+        with self.assertRaises(ValueError):
+            import_review(self.plan, self.state, self.folder, 'review', self.source)
+        self.assertEqual(self.state, before)
 
     def test_wrong_candidate_and_tampering_rejected_before_mutation(self):
         for change in ['candidate', 'report', 'evidence']:
@@ -177,17 +180,24 @@ class WorkflowEvidenceTests(unittest.TestCase):
 
     def request(self, record, **fields):
         path = self.folder / record['receipt']
-        path.with_name('request.json').write_text(json.dumps(
+        request = path.with_name('request.json')
+        request.write_text(json.dumps(
             dict(run_id=record['run_id'], candidate=record['candidate'], **fields),
         ))
+        receipt = json.loads(path.read_bytes())
+        receipt['request_sha256'] = digest(request.read_bytes())
+        path.write_text(json.dumps(receipt))
+        record['receipt_sha256'] = digest(path.read_bytes())
         return record
 
     def ci(self, run_id):
         return self.request(self.receipt(run_id), step={'id': 'github-ci'})
 
-    def manifest(self, decision, **fields):
+    def manifest(self, decision, *, regression_tests=None, **fields):
         report = dict(candidate_id=self.candidate['id'], reviewer='fixture reviewer',
                       decision=decision, findings=[] if decision == 'pass' else ['fixture defect'])
+        if regression_tests is not None:
+            report['regression_tests'] = regression_tests
         path = self.folder / 'review.json'
         path.write_text(json.dumps(report))
         source = self.folder / 'manifest.json'
@@ -196,6 +206,43 @@ class WorkflowEvidenceTests(unittest.TestCase):
             evidence={str(self.evidence): digest(self.evidence.read_bytes())}, **fields,
         )))
         return source
+
+    def cli(self, *args):
+        import loop
+
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(loop, 'load_plan', return_value=(self.plan, 'fixture-plan')), \
+                patch.object(loop, 'git', return_value=str(self.folder / 'lock')), patch.object(loop, 'Budget'), \
+                patch.object(loop, 'snapshot', return_value=self.candidate), \
+                patch.object(sys, 'argv', ['loop.py', *args, '--plan', str(self.folder / 'plan.json'),
+                                           '--state', str(self.folder)]):
+            loop.main()
+        return json.loads(output.getvalue())
+
+    def save_state(self):
+        self.state['plan_sha256'] = 'fixture-plan'
+        (self.folder / 'lock').mkdir(exist_ok=True)
+        path = self.folder / 'state.json'
+        path.write_text(json.dumps(self.state))
+        return path
+
+    def recheck_receipt(self, run_id, check, test, *, candidate=None, status='passed'):
+        record = self.receipt(run_id)
+        if candidate is not None:
+            record['candidate'] = candidate
+        path = self.folder / record['receipt']
+        artifact = path.parent / 'artifacts' / 'vitest.json'
+        artifact.parent.mkdir()
+        artifact.write_text(json.dumps(dict(success=True, testResults=[
+            dict(assertionResults=[dict(fullName=test, status=status)]),
+        ])))
+        name = str(artifact.relative_to(self.folder))
+        receipt = json.loads(path.read_bytes())
+        receipt['attachments'] = {name: digest(artifact.read_bytes())}
+        path.write_text(json.dumps(receipt))
+        record = self.request(record, step=check)
+        self.state['history'].append(dict(step=check['id'], **record))
+        return dict(run_id=run_id, artifact=name)
 
     def test_imported_pass_requires_current_verified_ci(self):
         source = self.manifest('pass')
@@ -224,44 +271,105 @@ class WorkflowEvidenceTests(unittest.TestCase):
             self.assertEqual(self.state['steps']['review'], {'status': 'pending'})
         source = self.manifest('pass', supersedes=[fail['run_id']],
                                resolution='Fixture reran the checks that demonstrated the defect')
-        import_review(self.plan, self.state, self.folder, 'review', source)
-        self.assertEqual(self.state['steps']['review']['status'], 'passed')
+        with self.assertRaises(ValueError):
+            import_review(self.plan, self.state, self.folder, 'review', source)
+        self.assertEqual(self.state['steps']['review'], {'status': 'pending'})
 
     def test_gate_and_decide_recheck_transitive_ci_evidence(self):
-        import loop
-
         self.state['steps']['github-ci'] = self.ci('ci')
         import_review(self.plan, self.state, self.folder, 'review', self.manifest('pass'))
-        self.state['plan_sha256'] = 'fixture-plan'
-        path = self.folder / 'state.json'
-        lock = self.folder / 'lock'
-        lock.mkdir()
+        path = self.save_state()
         source = self.folder / 'decision.json'
         source.write_text(json.dumps(dict(actor='Fixture', decision='accept',
                                          candidate_id=self.candidate['id'], step='product',
                                          source_ref='fixture only')))
 
-        def cli(*args):
-            output = io.StringIO()
-            with redirect_stdout(output), patch.object(loop, 'load_plan', return_value=(self.plan, 'fixture-plan')), \
-                    patch.object(loop, 'git', return_value=str(lock)), patch.object(loop, 'Budget'), \
-                    patch.object(loop, 'snapshot', return_value=self.candidate), \
-                    patch.object(sys, 'argv', ['loop.py', *args, '--plan', str(self.folder / 'plan.json'),
-                                               '--state', str(self.folder)]):
-                loop.main()
-            return json.loads(output.getvalue())
-
-        path.write_text(json.dumps(self.state))
-        self.assertEqual(cli('gate')['ready'], ['product'])
+        self.assertEqual(self.cli('gate')['ready'], ['product'])
         self.state['steps']['github-ci'] = {'status': 'waiting'}
         path.write_text(json.dumps(self.state))
-        blocked = cli('gate')
+        blocked = self.cli('gate')
         self.assertEqual(blocked['status'], 'environment-error')
         self.assertNotIn('product', blocked.get('ready', []))
-        result = cli('decide', '--step', 'product', '--source', str(source),
-                     '--actor', 'Fixture', '--decision', 'accept')
+        result = self.cli('decide', '--step', 'product', '--source', str(source),
+                          '--actor', 'Fixture', '--decision', 'accept')
         self.assertEqual(result['status'], 'environment-error')
         self.assertEqual(json.loads(path.read_text()), self.state)
+
+    def test_import_closes_only_with_a_fresh_bound_test_and_rechecks_on_gate(self):
+        check = self.plan['steps'][0]
+        finding = 'fixture defect'
+        test = 'scenario restores the previous scene'
+        old = self.recheck_receipt('old-test', check, test)
+        original = self.manifest('rework', regression_tests={finding: dict(step=check['id'], test=test)})
+        self.save_state()
+        failure = self.cli('review-import', '--step', 'review', '--source', str(original))['run_id']
+        self.state = json.loads((self.folder / 'state.json').read_bytes())
+        failed_attachment = str(next((self.folder / 'runs' / failure / 'artifacts').glob('0-*')).relative_to(self.folder))
+        unrelated = self.recheck_receipt('different-test', check, 'another scenario')
+        skipped = self.recheck_receipt('skipped-test', check, test, status='pending')
+        wrong_candidate = self.recheck_receipt('other-candidate', check, test, candidate={**self.candidate, 'id': 'old'})
+        genuine = self.recheck_receipt('fresh-test', check, test)
+        self.state['steps']['github-ci'] = self.ci('ci')
+
+        for proof in ({'run_id': failure, 'artifact': failed_attachment}, old, unrelated, skipped,
+                      wrong_candidate, {**genuine, 'artifact': failed_attachment}):
+            with self.subTest(proof=proof):
+                source = self.manifest('pass', supersedes=[failure], resolution='Rechecked the finding',
+                                       rechecks={failure: {finding: proof}})
+                path = self.save_state()
+                result = self.cli('review-import', '--step', 'review', '--source', str(source))
+                self.assertEqual(result['status'], 'environment-error')
+                self.assertEqual(json.loads(path.read_bytes()), self.state)
+                self.assertNotIn('product', self.cli('gate').get('ready', []))
+
+        source = self.manifest('pass', supersedes=[failure], resolution='Rechecked the finding',
+                               rechecks={failure: {finding: genuine}})
+        self.state['steps']['github-ci'] = {'status': 'waiting'}
+        path = self.save_state()
+        result = self.cli('review-import', '--step', 'review', '--source', str(source))
+        self.assertIn('dependency is not passed', result['reason'])
+        self.assertEqual(json.loads(path.read_bytes()), self.state)
+
+        self.state['steps']['github-ci'] = self.ci('current-ci')
+        self.save_state()
+        self.assertEqual(self.cli('review-import', '--step', 'review', '--source', str(source))['decision'], 'pass')
+        self.assertEqual(self.cli('gate')['ready'], ['product'])
+
+        closed = json.loads(path.read_bytes())
+        self.state = closed
+        self.state['history'][-1].pop('rechecks')
+        self.save_state()
+        self.assertNotIn('product', self.cli('gate').get('ready', []))
+        closed['history'][-1]['rechecks'] = {failure: {finding: genuine}}
+        self.save_state()
+        (self.folder / genuine['artifact']).write_text('tampered fixture result')
+        self.assertNotIn('product', self.cli('gate').get('ready', []))
+        decision = self.folder / 'decision.json'
+        decision.write_text(json.dumps(dict(actor='Fixture', decision='accept',
+                                            candidate_id=self.candidate['id'], step='product',
+                                            source_ref='fixture only')))
+        result = self.cli('decide', '--step', 'product', '--source', str(decision),
+                          '--actor', 'Fixture', '--decision', 'accept')
+        self.assertEqual(result['status'], 'environment-error')
+        self.assertEqual(json.loads(path.read_bytes()), closed)
+
+    def test_configured_reviewer_can_recheck_a_finding_without_a_bound_test(self):
+        import loop
+
+        failure = import_review(self.plan, self.state, self.folder, 'review', self.manifest('rework'))['run_id']
+        self.state['steps']['github-ci'] = self.ci('ci')
+        step = self.plan['steps'][1]
+        report = dict(candidate_id=self.candidate['id'], reviewer='fixture', decision='pass', findings=[],
+                      supersedes=[failure], resolution='Rechecked fixture defect independently')
+        for run_id, requested in (('unbound-review', []), ('independent-review', [failure])):
+            review = self.request(self.receipt(run_id, report), step=step, unresolved_review_runs=requested)
+            self.state['running'] = dict(run_id=review['run_id'], candidate=self.candidate, step=step)
+            with patch.object(loop, 'snapshot', return_value=self.candidate):
+                loop.finish(self.plan, self.state, self.folder)
+            expected = 'passed' if requested else 'environment-error'
+            self.assertEqual(self.state['steps']['review']['status'], expected)
+        self.save_state()
+        self.assertEqual(self.cli('gate')['ready'], ['product'])
 
     def test_completed_review_cannot_pass_before_ci(self):
         import loop

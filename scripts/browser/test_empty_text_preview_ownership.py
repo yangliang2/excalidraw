@@ -157,12 +157,17 @@ def fixture_directory(name):
         environment_call(f'clean up {name} fixture directory', directory.cleanup)
 
 
-def run_node(operation, command, *, expected_environment=None, **kwargs):
+def run_fixture_command(operation, command, **kwargs):
     result = environment_call(operation, subprocess.run, command, **kwargs)
     if result.returncode < 0:
         raise ProtocolEnvironmentError(
             f'{operation}: terminated by signal {-result.returncode}',
         )
+    return result
+
+
+def run_node(operation, command, *, expected_environment=None, **kwargs):
+    result = run_fixture_command(operation, command, **kwargs)
     try:
         *events, report = (json.loads(line) for line in (result.stdout or '').splitlines())
     except ValueError:
@@ -310,18 +315,21 @@ class BuildFailureTests(unittest.TestCase):
             repo = CHECKER.parents[2]
             scripts = fixture / 'scripts/browser'
             app = fixture / 'excalidraw-app'
-            scripts.mkdir(parents=True)
-            app.mkdir()
-            (fixture / 'node_modules').symlink_to(repo / 'node_modules', target_is_directory=True)
+            environment_call('create Workbox scripts directory', scripts.mkdir, parents=True)
+            environment_call('create Workbox app directory', app.mkdir)
+            environment_call('link Workbox fixture dependencies', (fixture / 'node_modules').symlink_to,
+                             repo / 'node_modules', target_is_directory=True)
             for path in (CHECKER, PRODUCTION_CHECK):
-                shutil.copyfile(path, scripts / path.name)
+                environment_call(f'copy Workbox fixture script {path.name}', shutil.copyfile,
+                                 path, scripts / path.name)
 
-            (app / 'index.html').write_text(
+            environment_call('write Workbox fixture HTML', (app / 'index.html').write_text,
                 '<html><head></head><body><script type="module" src="/main.js"></script></body></html>',
             )
             entry = app / 'main.js'
-            entry.write_text('document.body.textContent = "Workbox fixture";')
-            (app / 'vite.config.mts').write_text("""
+            environment_call('write Workbox fixture entry', entry.write_text,
+                             'document.body.textContent = "Workbox fixture";')
+            environment_call('write Workbox fixture config', (app / 'vite.config.mts').write_text, """
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default {
@@ -330,7 +338,7 @@ export default {
 };
 """)
             preload = fixture / 'simulated-workbox-io.cjs'
-            preload.write_text("""
+            environment_call('write Workbox fault fixture', preload.write_text, """
 const { createRequire } = require('node:module');
 const pwaRequire = createRequire(require.resolve('vite-plugin-pwa'));
 const workboxRequire = createRequire(pwaRequire.resolve('workbox-build'));
@@ -351,9 +359,9 @@ fsExtra[operation] = async function (destination, ...args) {
                 for code in ('ENOSPC', 'EDQUOT'):
                     with self.subTest(simulated_workbox_operation=operation, code=code):
                         artifacts = fixture / f'{operation}-{code}'
-                        result = environment_call(
+                        result = run_fixture_command(
                             'run production checker against locked Workbox',
-                            subprocess.run, [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                            [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
                             env={
                                 **os.environ, 'NODE_OPTIONS': f'--require="{preload}"',
                                 'ARTIFACT_DIR': str(artifacts),
@@ -373,7 +381,8 @@ fsExtra[operation] = async function (destination, ...args) {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((output / 'sw.js').is_file())
 
-            entry.write_text('const ENOSPC = ; // EDQUOT')
+            environment_call('write invalid Workbox entry fixture', entry.write_text,
+                             'const ENOSPC = ; // EDQUOT')
             output = fixture / 'invalid-build'
             result, _, _ = run_node('build intentionally invalid fixture source', [*checker, str(output)],
                               cwd=app, capture_output=True, text=True, timeout=45)
@@ -412,9 +421,9 @@ import('vite').then(({ build }) => build()).catch((error) => {
             for fault, expected_exit in (('ENOSPC', 2), ('EDQUOT', 2), ('cause', 2), ('syntax', 1)):
                 with self.subTest(simulated_build_fault=fault):
                     artifacts = repo / fault
-                    result = environment_call(
+                    result = run_fixture_command(
                         'run production check with simulated Vite build failure',
-                        subprocess.run, [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                        [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
                         env={
                             **os.environ,
                             'NODE_OPTIONS': loader_option,
@@ -479,6 +488,37 @@ class BrowserFailureTests(unittest.TestCase):
 
 
 class ProtocolClassificationTests(unittest.TestCase):
+    def test_locked_workbox_fixture_resource_failures_exit_two_through_discovery(self):
+        mkdir = Path.mkdir
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def fail_setup(path, *args, **kwargs):
+            if path.name == 'browser' and path.parent.name == 'scripts':
+                raise OSError(code, 'simulated Workbox fixture directory failure')
+            return mkdir(path, *args, **kwargs)
+
+        def fail_cleanup(directory):
+            cleanup(directory)
+            raise OSError(errno.EIO, 'simulated Workbox fixture cleanup failure')
+
+        for operation, code in (('create', errno.ENOSPC), ('create', errno.EDQUOT),
+                                ('cleanup', errno.EIO)):
+            with self.subTest(operation=operation, code=code), patch.object(
+                unittest.TestLoader, 'testNamePatterns',
+                ['*.test_locked_workbox_preserves_simulated_output_failures'],
+            ), redirect_stderr(io.StringIO()) as log:
+                if operation == 'create':
+                    with patch.object(Path, 'mkdir', autospec=True, side_effect=fail_setup), \
+                            patch.object(subprocess, 'run') as node:
+                        status = run_protocol_tests()
+                    node.assert_not_called()
+                else:
+                    with patch.object(tempfile.TemporaryDirectory, 'cleanup', autospec=True,
+                                      side_effect=fail_cleanup):
+                        status = run_protocol_tests()
+                self.assertIn('Ran 1 test', log.getvalue())
+                self.assertEqual(status, 2, log.getvalue())
+
     def test_frozen_fixture_temp_failures_exit_two_through_discovery(self):
         directory = tempfile.TemporaryDirectory
 

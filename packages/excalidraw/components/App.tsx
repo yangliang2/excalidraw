@@ -3676,26 +3676,58 @@ class App extends React.Component<AppProps, AppState> {
     this.scene.replaceAllElements([...projected.values()]);
   }
 
-  public syncActionResult = withBatchedUpdates((actionResult: ActionResult) => {
+  public syncActionResult = (actionResult: ActionResult) => {
     if (this.unmounted || actionResult === false) {
       return;
     }
 
-    const draft = this.text.newShapeLabelDraft;
     // Open File returns a file map even when no files need replacing.
     const replacingScene =
       !!actionResult.elements &&
       actionResult.captureUpdate === CaptureUpdateAction.IMMEDIATELY &&
       (actionResult.replaceFiles || !!actionResult.files);
-    const discardingShapeLabel = draft && replacingScene;
-    if (discardingShapeLabel) {
-      this.text.discardNewShapeLabel();
+    if (replacingScene) {
+      // The live scene changes synchronously. Finish the React update and its
+      // Store commit before input can act on the newly loaded scene.
+      flushSync(() => this.applyActionResult(actionResult, true));
+    } else {
+      this.applyBatchedActionResult(actionResult);
+    }
+  };
+
+  private applyBatchedActionResult = withBatchedUpdates(
+    (actionResult: Exclude<ActionResult, false>) =>
+      this.applyActionResult(actionResult),
+  );
+
+  private applyActionResult(
+    actionResult: Exclude<ActionResult, false>,
+    replacingScene = false,
+  ) {
+    const draft = this.text.newShapeLabelDraft;
+    if (replacingScene && actionResult.elements) {
+      // Repair old and new indices together so Undo can restore the old scene.
+      // Keep the repair ahead of the replacement without recording an edit.
+      const previous = this.scene.getElementsIncludingDeleted();
+      if (draft) {
+        const projected = previous.map((element) => ({ ...element }));
+        syncInvalidIndices([...projected, ...actionResult.elements]);
+        this.scheduleDraftSceneUpdate({}, CaptureUpdateAction.NEVER, projected);
+        this.text.discardNewShapeLabel();
+      } else {
+        syncInvalidIndices([...previous, ...actionResult.elements]);
+        this.store.scheduleMicroAction({
+          action: CaptureUpdateAction.NEVER,
+          elements: previous,
+          appState: undefined,
+        });
+      }
     }
 
-    let actionAppState: Partial<AppState> = discardingShapeLabel
-      ? { ...actionResult.appState, newElement: null }
+    let actionAppState: Partial<AppState> = replacingScene
+      ? { ...actionResult.appState, newElement: null, isLoading: false }
       : actionResult.appState || {};
-    let editingTextElement = discardingShapeLabel
+    let editingTextElement = replacingScene
       ? null
       : actionAppState.editingTextElement || null;
     if (actionResult.elements && editingTextElement) {
@@ -3753,11 +3785,7 @@ class App extends React.Component<AppProps, AppState> {
       this.addNewImagesToImageCache();
     }
 
-    if (
-      actionResult.appState ||
-      discardingShapeLabel ||
-      this.state.contextMenu
-    ) {
+    if (actionResult.appState || replacingScene || this.state.contextMenu) {
       let viewModeEnabled = actionResult?.appState?.viewModeEnabled || false;
       let zenModeEnabled = actionResult?.appState?.zenModeEnabled || false;
       const theme =
@@ -3801,7 +3829,7 @@ class App extends React.Component<AppProps, AppState> {
     if (!didUpdate) {
       this.scene.triggerUpdate();
     }
-  });
+  }
 
   public scheduleCapture = () => this.store.scheduleCapture();
 
@@ -11575,10 +11603,6 @@ class App extends React.Component<AppProps, AppState> {
           }
           this.syncActionResult({
             ...scene,
-            appState: {
-              ...(scene.appState || this.state),
-              isLoading: false,
-            },
             replaceFiles: true,
             captureUpdate: CaptureUpdateAction.IMMEDIATELY,
           });
@@ -11726,34 +11750,8 @@ class App extends React.Component<AppProps, AppState> {
           });
           return;
         }
-        // Keep the old and new fractional indices distinct on undo, without
-        // capturing the index repair as an edit.
-        if (this.text.newShapeLabelDraft) {
-          const previous = this.scene
-            .getElementsIncludingDeleted()
-            .map((element) => ({ ...element }));
-          syncInvalidIndices(previous.concat(ret.data.elements));
-          this.scheduleDraftSceneUpdate(
-            {},
-            CaptureUpdateAction.NEVER,
-            previous,
-          );
-        } else {
-          syncInvalidIndices(elements.concat(ret.data.elements));
-          this.store.scheduleMicroAction({
-            action: CaptureUpdateAction.NEVER,
-            elements,
-            appState: undefined,
-          });
-        }
-
-        this.setState({ isLoading: true });
         this.syncActionResult({
           ...ret.data,
-          appState: {
-            ...(ret.data.appState || this.state),
-            isLoading: false,
-          },
           replaceFiles: true,
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });

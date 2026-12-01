@@ -76,6 +76,153 @@ describe("label draft transaction boundaries", () => {
 
   const startLabel = () => new Pointer("mouse").doubleClickAt(300, 300);
 
+  it.each([
+    { captureUpdate: CaptureUpdateAction.NEVER, sequence: "separate" },
+    { captureUpdate: CaptureUpdateAction.IMMEDIATELY, sequence: "separate" },
+    { captureUpdate: CaptureUpdateAction.NEVER, sequence: "confirm" },
+    { captureUpdate: CaptureUpdateAction.IMMEDIATELY, sequence: "confirm" },
+    { captureUpdate: CaptureUpdateAction.NEVER, sequence: "batched" },
+    { captureUpdate: CaptureUpdateAction.IMMEDIATELY, sequence: "batched" },
+  ])(
+    "undoes local input to an explicitly cleared label ($captureUpdate, $sequence)",
+    async ({ captureUpdate, sequence }) => {
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={sequence === "separate" ? undefined : onIncrement}
+        />,
+      );
+      const { container, editor } = await openEmptyLabel();
+      const labelId = h.state.editingTextElement!.id;
+      const reference = { type: "text", id: labelId };
+      const originalText = "Published host label";
+      const localText = "Local input after the host cleared the label";
+      const undoDepth = h.history.undoStack.length;
+      const immediately = captureUpdate === CaptureUpdateAction.IMMEDIATELY;
+      onIncrement.mockClear();
+      const revise = (
+        value: string,
+        capture: CaptureUpdateActionType,
+        bind = false,
+      ) =>
+        h.app.updateScene({
+          elements: h.app.scene.getElementsIncludingDeleted().map((el) => {
+            if (el.id === labelId && el.type === "text") {
+              return newElementWith(
+                el,
+                { originalText: value, text: value },
+                true,
+              );
+            }
+            return bind && el.id === container.id
+              ? newElementWith(el, {
+                  boundElements: [{ id: labelId, type: "text" }],
+                })
+              : el;
+          }),
+          captureUpdate: capture,
+        });
+      const expectLabel = (
+        getElement: (id: string) => unknown,
+        originalText: string,
+      ) => {
+        expect(getElement(labelId)).toMatchObject({
+          originalText,
+          containerId: container.id,
+          isDeleted: false,
+        });
+        expect(getElement(container.id)).toMatchObject({
+          boundElements: [reference],
+        });
+      };
+      const publish = () =>
+        revise(originalText, CaptureUpdateAction.NEVER, true);
+      const expectCommittedLabel = (text: string) =>
+        expectLabel((id) => h.store.snapshot.elements.get(id), text);
+      const expectVisibleLabel = (text: string) =>
+        expectLabel((id) => h.app.scene.getNonDeletedElement(id), text);
+
+      if (sequence === "batched") {
+        act(() => {
+          publish();
+          revise("", captureUpdate);
+        });
+      } else {
+        act(publish);
+        expectCommittedLabel(originalText);
+        if (sequence === "confirm") {
+          act(() => revise("", CaptureUpdateAction.EVENTUALLY));
+          expectVisibleLabel("");
+          expectCommittedLabel(originalText);
+        }
+        act(() => revise("", captureUpdate));
+      }
+      expect(editor.isConnected).toBe(true);
+      expectVisibleLabel("");
+      expectCommittedLabel("");
+      expect(h.history.undoStack).toHaveLength(undoDepth + Number(immediately));
+      if (sequence !== "separate") {
+        const durable = onIncrement.mock.calls
+          .map(([increment]) => increment)
+          .filter(StoreIncrement.isDurable);
+        expect(durable).toHaveLength(Number(immediately));
+        if (immediately) {
+          expect(durable[0].change.elements[labelId]).toMatchObject({
+            originalText: "",
+            containerId: container.id,
+          });
+        }
+      }
+
+      updateTextEditor(editor, localText);
+      Keyboard.exitTextEditor(editor);
+      expectVisibleLabel(localText);
+      expect(h.history.undoStack).toHaveLength(
+        undoDepth + Number(immediately) + 1,
+      );
+      Keyboard.undo();
+      expectVisibleLabel("");
+      expectCommittedLabel("");
+      if (immediately) {
+        Keyboard.undo();
+        expectVisibleLabel(originalText);
+        Keyboard.redo();
+        expectVisibleLabel("");
+      }
+      Keyboard.redo();
+      expectVisibleLabel(localText);
+      expectCommittedLabel(localText);
+    },
+  );
+
+  it.each([CaptureUpdateAction.NEVER, CaptureUpdateAction.IMMEDIATELY])(
+    "keeps a locally erased draft out of an echoed %s update",
+    async (captureUpdate) => {
+      await render(<Excalidraw handleKeyboardGlobally />);
+      const { editor } = await openEmptyLabel();
+      const labelId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, "Local draft");
+      updateTextEditor(editor, "");
+      const undoDepth = h.history.undoStack.length;
+      act(() =>
+        h.app.updateScene({
+          elements: h.app.scene
+            .getElementsIncludingDeleted()
+            .map((el) =>
+              el.id === labelId ? newElementWith(el, {}, true) : el,
+            ),
+          captureUpdate,
+        }),
+      );
+      expect(h.app.scene.getNonDeletedElement(labelId)?.id).toBe(labelId);
+      expect(h.store.snapshot.elements.get(labelId)).toBeUndefined();
+      Keyboard.exitTextEditor(editor);
+      expect(h.app.scene.getNonDeletedElement(labelId)).toBeNull();
+      expect(h.history.undoStack).toHaveLength(undoDepth);
+    },
+  );
+
   it.each([200, 250])(
     "does not record a host-only resize to 250×%s when an empty label is submitted",
     async (height) => {

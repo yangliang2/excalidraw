@@ -1,4 +1,4 @@
-"""Simulated preview and Playwright fixtures exercising the Node checker."""
+"""Simulated build, preview and Playwright fixtures for the production check."""
 import errno
 from contextlib import contextmanager, redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,9 +17,35 @@ from unittest.mock import MagicMock, patch
 
 
 CHECKER = Path(__file__).with_name('empty-text-history.mjs')
+PRODUCTION_CHECK = CHECKER.with_name('check-empty-text-production.py')
 MARKER = 'preview-marker.txt'
 TOKEN = 'fixture-preview-token'
 RESOURCE_ERRNOS = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, errno.EAGAIN}
+VITE_FIXTURE = """
+export function resolve(specifier, context, nextResolve) {
+  if (specifier === 'vite') {
+    return { url: import.meta.url, shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+}
+
+export async function build() {
+  const fault = process.env.SIMULATED_BUILD_FAULT;
+  const resourceError = (code) => Object.assign(new Error('simulated write failure'), { code });
+  switch (fault) {
+    case 'ENOSPC':
+      throw resourceError(fault);
+    case 'EDQUOT':
+      throw Object.assign(new Error('simulated Rollup plugin error'), {
+        code: 'PLUGIN_ERROR', pluginCode: fault,
+      });
+    case 'cause':
+      throw new Error('simulated wrapper error', { cause: resourceError('ENOSPC') });
+    default:
+      throw new SyntaxError('simulated syntax error in source mentioning ENOSPC and EDQUOT');
+  }
+}
+"""
 PLAYWRIGHT_FIXTURE = """
 import { EventEmitter } from 'node:events';
 import { writeSync } from 'node:fs';
@@ -274,6 +301,54 @@ class PreviewOwnershipTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse(imported)
         self.assertEqual(paths, ['/' + MARKER])
+
+
+class BuildFailureTests(unittest.TestCase):
+    def test_production_check_preserves_typed_build_resource_failures(self):
+        with fixture_directory('Vite build') as directory:
+            repo = Path(directory)
+            scripts = repo / 'scripts/browser'
+            bin_dir = repo / 'node_modules/.bin'
+            for path in (scripts, bin_dir, repo / 'excalidraw-app'):
+                environment_call('create Vite fixture directory', path.mkdir, parents=True)
+            for path in (CHECKER, PRODUCTION_CHECK):
+                environment_call('copy production entry point', shutil.copyfile, path, scripts / path.name)
+
+            loader = repo / 'vite-fixture.mjs'
+            environment_call('write Vite loader fixture', loader.write_text, VITE_FIXTURE)
+            # The legacy CLI logs every thrown error and exits 1. Exercise it
+            # for the failing control without requiring Vite to be installed.
+            cli = bin_dir / 'vite'
+            environment_call('write Vite CLI fixture', cli.write_text, """#!/usr/bin/env node
+if (process.argv[2] !== 'build') {
+  console.error('unexpected preview startup');
+  process.exit(3);
+}
+import('vite').then(({ build }) => build()).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+""")
+            environment_call('make Vite CLI fixture executable', cli.chmod, 0o755)
+
+            loader_option = f'--experimental-loader="{loader.as_uri()}"'
+            for fault, expected_exit in (('ENOSPC', 2), ('EDQUOT', 2), ('cause', 2), ('syntax', 1)):
+                with self.subTest(simulated_build_fault=fault):
+                    artifacts = repo / fault
+                    result = environment_call(
+                        'run production check with simulated Vite build failure',
+                        subprocess.run, [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                        env={
+                            **os.environ,
+                            'NODE_OPTIONS': loader_option,
+                            'SIMULATED_BUILD_FAULT': fault,
+                            'ARTIFACT_DIR': str(artifacts),
+                        },
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertIn('simulated', result.stderr)
+                    self.assertFalse((artifacts / 'server.log').exists())
+                    self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
 
 
 class BrowserFailureTests(unittest.TestCase):

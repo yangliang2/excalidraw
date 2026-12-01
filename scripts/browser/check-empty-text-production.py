@@ -33,13 +33,14 @@ def main():
         'BASE_URL': 'http://127.0.0.1:5176',
     }
     vite = str(repo / 'node_modules/.bin/vite')
+    checker = repo / 'scripts/browser/empty-text-history.mjs'
     stage = 'build'
 
     try:
         artifacts.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='empty-text-production-') as build:
             subprocess.run(
-                [vite, 'build', '--outDir', build, '--base', '/'],
+                ['node', str(checker), 'build', build],
                 cwd=app, env=env, check=True, timeout=600,
             )
             stage = 'preview'
@@ -57,7 +58,7 @@ def main():
                         raise OSError('preview exited; inspect server.log')
                     stage = 'browser'
                     subprocess.run(
-                        ['node', 'scripts/browser/empty-text-history.mjs'],
+                        ['node', str(checker)],
                         cwd=repo, env={
                             **env,
                             'PREVIEW_PID': str(server.pid),
@@ -76,7 +77,7 @@ def main():
     except subprocess.CalledProcessError as error:
         print(f'{stage} failed: {error}', file=sys.stderr)
         code = error.returncode
-        if code < 0 or code in (126, 127) or (stage == 'browser' and code == 2):
+        if code < 0 or code in (2, 126, 127):
             return 2
         return 1
     except (OSError, subprocess.TimeoutExpired) as error:

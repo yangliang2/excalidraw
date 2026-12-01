@@ -3,6 +3,51 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
+const buildResourceCodes = new Set(["ENOSPC", "EDQUOT"]);
+
+const isBuildResourceError = (error) => {
+  const seen = new Set();
+  for (let cause = error; cause && !seen.has(cause); cause = cause.cause) {
+    if (
+      buildResourceCodes.has(cause.code) ||
+      (cause.code === "PLUGIN_ERROR" &&
+        buildResourceCodes.has(cause.pluginCode))
+    ) {
+      return true;
+    }
+    seen.add(cause);
+  }
+  return false;
+};
+
+const buildProduction = async (outDir) => {
+  let vite;
+  try {
+    vite = await import("vite");
+  } catch (error) {
+    console.error("Could not load Vite", error);
+    return 2;
+  }
+
+  try {
+    await vite.build({ base: "/", build: { outDir } });
+    return 0;
+  } catch (error) {
+    console.error("Vite build failed", error);
+    return isBuildResourceError(error) ? 2 : 1;
+  }
+};
+
+if (process.argv[2] === "build") {
+  const code = await buildProduction(process.argv[3]);
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (stream) => new Promise((resolve) => stream.write("", resolve)),
+    ),
+  );
+  process.exit(code);
+}
+
 const output =
   process.env.ARTIFACT_DIR ||
   process.env.WORKFLOW_ARTIFACT_DIR ||

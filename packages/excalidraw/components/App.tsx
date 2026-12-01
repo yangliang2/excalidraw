@@ -3269,11 +3269,11 @@ class App extends React.Component<AppProps, AppState> {
           label &&
           isTextElement(label) &&
           !label.isDeleted &&
-          label.originalText.trim() &&
           visibleLabel &&
           isTextElement(visibleLabel)
         ) {
           // Position, size and wrapped text are derived by the bound editor.
+          // Authored changes (including clearing the body) belong to the host.
           // A version-only echo of editor input does not publish that input.
           const authoredFieldsChangedFrom = (previous: ExcalidrawTextElement) =>
             hasElementContentChange(previous, {

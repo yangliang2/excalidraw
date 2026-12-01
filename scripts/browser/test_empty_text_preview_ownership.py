@@ -304,6 +304,83 @@ class PreviewOwnershipTests(unittest.TestCase):
 
 
 class BuildFailureTests(unittest.TestCase):
+    def test_locked_workbox_preserves_simulated_output_failures(self):
+        with fixture_directory('Workbox build') as directory:
+            fixture = Path(directory)
+            repo = CHECKER.parents[2]
+            scripts = fixture / 'scripts/browser'
+            app = fixture / 'excalidraw-app'
+            scripts.mkdir(parents=True)
+            app.mkdir()
+            (fixture / 'node_modules').symlink_to(repo / 'node_modules', target_is_directory=True)
+            for path in (CHECKER, PRODUCTION_CHECK):
+                shutil.copyfile(path, scripts / path.name)
+
+            (app / 'index.html').write_text(
+                '<html><head></head><body><script type="module" src="/main.js"></script></body></html>',
+            )
+            entry = app / 'main.js'
+            entry.write_text('document.body.textContent = "Workbox fixture";')
+            (app / 'vite.config.mts').write_text("""
+import { VitePWA } from 'vite-plugin-pwa';
+
+export default {
+  build: { minify: false },
+  plugins: [VitePWA({ workbox: { mode: 'development' } })],
+};
+""")
+            preload = fixture / 'simulated-workbox-io.cjs'
+            preload.write_text("""
+const { createRequire } = require('node:module');
+const pwaRequire = createRequire(require.resolve('vite-plugin-pwa'));
+const workboxRequire = createRequire(pwaRequire.resolve('workbox-build'));
+const writerPath = workboxRequire.resolve('./lib/write-sw-using-default-template');
+const fsExtra = createRequire(writerPath)('fs-extra');
+const operation = process.env.SIMULATED_WORKBOX_OPERATION;
+const code = process.env.SIMULATED_WORKBOX_CODE;
+const original = fsExtra[operation];
+
+fsExtra[operation] = async function (destination, ...args) {
+  if (String(destination).includes('empty-text-production-')) {
+    throw Object.assign(new Error('simulated Workbox output failure'), { code });
+  }
+  return original.call(this, destination, ...args);
+};
+""")
+            for operation in ('mkdirp', 'writeFile'):
+                for code in ('ENOSPC', 'EDQUOT'):
+                    with self.subTest(simulated_workbox_operation=operation, code=code):
+                        artifacts = fixture / f'{operation}-{code}'
+                        result = environment_call(
+                            'run production checker against locked Workbox',
+                            subprocess.run, [sys.executable, str(scripts / PRODUCTION_CHECK.name)],
+                            env={
+                                **os.environ, 'NODE_OPTIONS': f'--require="{preload}"',
+                                'ARTIFACT_DIR': str(artifacts),
+                                'SIMULATED_WORKBOX_OPERATION': operation,
+                                'SIMULATED_WORKBOX_CODE': code,
+                            },
+                            capture_output=True, text=True, timeout=45,
+                        )
+                        self.assertIn('simulated Workbox output failure', result.stderr)
+                        self.assertFalse((artifacts / 'server.log').exists())
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+            checker = ['node', str(scripts / CHECKER.name), 'build']
+            output = fixture / 'successful-build'
+            result, _, _ = run_node('build a real service worker', [*checker, str(output)],
+                              cwd=app, capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((output / 'sw.js').is_file())
+
+            entry.write_text('const ENOSPC = ; // EDQUOT')
+            output = fixture / 'invalid-build'
+            result, _, _ = run_node('build intentionally invalid fixture source', [*checker, str(output)],
+                              cwd=app, capture_output=True, text=True, timeout=45)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('ENOSPC', result.stderr)
+            self.assertFalse((output / 'sw.js').exists())
+
     def test_production_check_preserves_typed_build_resource_failures(self):
         with fixture_directory('Vite build') as directory:
             repo = Path(directory)

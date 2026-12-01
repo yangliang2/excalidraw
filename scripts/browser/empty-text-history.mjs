@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, writeFile } from "node:fs/promises";
 import { get } from "node:http";
+import { createRequire } from "node:module";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const buildResourceCodes = new Set(["ENOSPC", "EDQUOT"]);
@@ -20,6 +23,76 @@ const isBuildResourceError = (error) => {
   return false;
 };
 
+const preserveWorkboxResourceErrors = (root, outDir) => {
+  const appRequire = createRequire(resolve(root, "package.json"));
+  const pwaRequire = createRequire(appRequire.resolve("vite-plugin-pwa"));
+  const workboxRequire = createRequire(pwaRequire.resolve("workbox-build"));
+  const writerPath = workboxRequire.resolve(
+    "./lib/write-sw-using-default-template",
+  );
+  const writer = workboxRequire(writerPath);
+  const fs = createRequire(writerPath)("fs-extra");
+  const originalWriter = writer.writeSWUsingDefaultTemplate;
+  const invocation = new AsyncLocalStorage();
+  const inOutput = (destination) => {
+    const path = relative(outDir, resolve(destination));
+    return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+  };
+
+  // The pinned Workbox writer replaces both filesystem exceptions with an
+  // Error containing only the message. Keep the original exception at the
+  // filesystem boundary and restore it only if that writer rejects.
+  const originals = Object.entries({
+    mkdirp: fs.mkdirp,
+    writeFile: fs.writeFile,
+  });
+  for (const [name, original] of originals) {
+    fs[name] = function (destination, ...args) {
+      const active = invocation.getStore();
+      if (
+        !active ||
+        typeof destination !== "string" ||
+        !inOutput(destination)
+      ) {
+        return original.call(this, destination, ...args);
+      }
+      const write = async () => {
+        try {
+          return await original.call(this, destination, ...args);
+        } catch (error) {
+          if (buildResourceCodes.has(error?.code)) {
+            active.error ??= error;
+          }
+          throw error;
+        }
+      };
+      return write();
+    };
+  }
+  writer.writeSWUsingDefaultTemplate = async function (options) {
+    if (!inOutput(options.swDest)) {
+      return originalWriter.call(this, options);
+    }
+    const active = {};
+    try {
+      return await invocation.run(active, () =>
+        originalWriter.call(this, options),
+      );
+    } catch (error) {
+      if (active.error) {
+        error.cause ??= active.error;
+      }
+      throw error;
+    }
+  };
+  return () => {
+    writer.writeSWUsingDefaultTemplate = originalWriter;
+    for (const [name, original] of originals) {
+      fs[name] = original;
+    }
+  };
+};
+
 const buildProduction = async (outDir) => {
   let vite;
   try {
@@ -29,12 +102,35 @@ const buildProduction = async (outDir) => {
     return 2;
   }
 
+  let restoreWorkbox;
   try {
-    await vite.build({ base: "/", build: { outDir } });
+    await vite.build({
+      base: "/",
+      build: { outDir },
+      plugins: [
+        {
+          name: "preserve-workbox-resource-errors",
+          configResolved(config) {
+            if (
+              config.plugins.some(
+                ({ name }) => name === "vite-plugin-pwa:build",
+              )
+            ) {
+              restoreWorkbox = preserveWorkboxResourceErrors(
+                config.root,
+                resolve(config.root, config.build.outDir),
+              );
+            }
+          },
+        },
+      ],
+    });
     return 0;
   } catch (error) {
     console.error("Vite build failed", error);
     return isBuildResourceError(error) ? 2 : 1;
+  } finally {
+    restoreWorkbox?.();
   }
 };
 

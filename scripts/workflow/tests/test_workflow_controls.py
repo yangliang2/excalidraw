@@ -1,10 +1,13 @@
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -22,11 +25,8 @@ class ControlsTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.repo = self.root / 'repo'
         self.repo.mkdir()
-        for args in [('init', '-q'), ('config', 'user.email', 'test@example.invalid'),
-                     ('config', 'user.name', 'fixture'), ('commit', '--allow-empty', '-qm', 'fixture')]:
-            subprocess.run(['git', '-C', str(self.repo), *args], check=True)
-        head = subprocess.check_output(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], text=True).strip()
-        self.candidate = dict(id='fixture-id', head=head, base=head, spec={'spec.md': 'frozen'})
+        self.candidate = dict(id='fixture-id', head='fixture-head', base='fixture-base',
+                              spec={'spec.md': 'frozen'})
         self.plan = dict(repo=str(self.repo), steps=[dict(id='review', kind='review', deps=[]),
                         dict(id='product', kind='human', deps=['review'])])
         self.state = dict(candidate=self.candidate, history=[], steps={'review': {'status': 'passed'}, 'product': {'status': 'passed'}})
@@ -102,21 +102,32 @@ class ControlsTests(unittest.TestCase):
                 scoped_paths(dict(write_paths=[path]), req, 'repair')
 
     def test_real_design_receipt_controls_cross_module_expansion(self):
+        from task_budget import digest as episode_digest
+
         run = self.folder / 'runs' / 'design'
         run.mkdir(parents=True)
-        report = dict(candidate_id='fixture-id', decision='proceed', plan='fixture', write_paths=['other/module.ts'])
+        failures = ['fixture-failure']
+        episode = episode_digest({'candidate': self.candidate['id'], 'runs': failures})
+        report = dict(candidate_id='fixture-id', decision='proceed', plan='fixture',
+                      rationale='Fixture implementation', evidence_runs=failures,
+                      write_paths=['other/module.ts'])
         (run / 'stdout.log').write_text(json.dumps(report))
         (run / 'stderr.log').write_text('')
-        receipt = {}
+        request = dict(run_id='design', candidate=self.candidate, failure_runs=failures,
+                       step=dict(kind='design', episode=episode))
+        (run / 'request.json').write_text(json.dumps(request))
+        receipt = dict(run_id='design', returncode=0)
         for key in ['stdout', 'stderr']:
             path = run / (key + '.log')
             receipt[key] = str(path.relative_to(self.folder))
             receipt[key + '_sha256'] = digest(path.read_bytes())
         path = run / 'result.json'
         path.write_text(json.dumps(receipt))
-        design = dict(run_id='design', grant_id='grant', candidate=self.candidate, report=report,
+        design = dict(run_id='design', grant_id=None, candidate=self.candidate, report=report,
+                      status='passed', episode=episode,
                       receipt=str(path), receipt_sha256=digest(path.read_bytes()))
-        req = dict(repo=str(self.repo), candidate=self.candidate, budget=dict(grants=[dict(grant_id='grant')], designs=[design]))
+        req = dict(repo=str(self.repo), candidate=self.candidate, failure_runs=failures,
+                   budget=dict(designs=[design]))
         policy = dict(write_paths=['a'], scope_paths=['other/module.ts'])
         allowed, proof = scoped_paths(policy, req, 'repair')
         self.assertEqual(allowed, ['a', 'other/module.ts'])
@@ -124,6 +135,209 @@ class ControlsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scoped_paths(dict(write_paths=['a'], scope_paths=['different']), req, 'repair')
         (run / 'stdout.log').write_text('{}')
+        with self.assertRaises(ValueError):
+            scoped_paths(policy, req, 'repair')
+
+
+class WorkflowEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.repo = SCRIPTS.parents[1]
+        head = subprocess.check_output(
+            ['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], text=True,
+        ).strip()
+        self.candidate = dict(id='candidate', base=head, head=head, spec={'spec.md': 'frozen'})
+        self.plan = dict(repo=str(self.repo), _adapter_hashes={}, steps=[
+            dict(id='github-ci', kind='check', deps=[]),
+            dict(id='review', kind='review', deps=['github-ci']),
+            dict(id='product', kind='human', deps=['review']),
+        ])
+        self.state = dict(candidate=self.candidate, history=[], steps={
+            'github-ci': {'status': 'waiting'},
+            'review': {'status': 'pending'},
+            'product': {'status': 'pending'},
+        })
+        self.evidence = self.folder / 'review-evidence.log'
+        self.evidence.write_text('fixture reviewer inspected the check receipt')
+
+    def receipt(self, run_id, report=None):
+        run = self.folder / 'runs' / run_id
+        run.mkdir(parents=True)
+        receipt = {'run_id': run_id, 'returncode': 0}
+        for name, body in (('stdout', json.dumps(report)), ('stderr', '')):
+            log = run / (name + '.log')
+            log.write_text(body)
+            receipt.update({name: str(log.relative_to(self.folder)), name + '_sha256': digest(log.read_bytes())})
+        path = run / 'result.json'
+        path.write_text(json.dumps(receipt))
+        return dict(run_id=run_id, candidate=self.candidate, status='passed',
+                    receipt=str(path.relative_to(self.folder)), receipt_sha256=digest(path.read_bytes()))
+
+    def request(self, record, **fields):
+        path = self.folder / record['receipt']
+        path.with_name('request.json').write_text(json.dumps(
+            dict(run_id=record['run_id'], candidate=record['candidate'], **fields),
+        ))
+        return record
+
+    def ci(self, run_id):
+        return self.request(self.receipt(run_id), step={'id': 'github-ci'})
+
+    def manifest(self, decision, **fields):
+        report = dict(candidate_id=self.candidate['id'], reviewer='fixture reviewer',
+                      decision=decision, findings=[] if decision == 'pass' else ['fixture defect'])
+        path = self.folder / 'review.json'
+        path.write_text(json.dumps(report))
+        source = self.folder / 'manifest.json'
+        source.write_text(json.dumps(dict(
+            candidate=self.candidate, report=str(path), report_sha256=digest(path.read_bytes()),
+            evidence={str(self.evidence): digest(self.evidence.read_bytes())}, **fields,
+        )))
+        return source
+
+    def test_imported_pass_requires_current_verified_ci(self):
+        source = self.manifest('pass')
+        for record in (
+            {'status': 'waiting'},
+            {**self.ci('old-ci'), 'candidate': {**self.candidate, 'id': 'old'}},
+            {**self.ci('tampered-ci'), 'receipt_sha256': 'bad digest'},
+        ):
+            self.state['steps']['github-ci'] = record
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                import_review(self.plan, self.state, self.folder, 'review', source)
+            self.assertEqual(self.state['history'], [])
+            self.assertEqual(self.state['steps']['product'], {'status': 'pending'})
+        self.state['steps']['github-ci'] = self.ci('current-ci')
+        import_review(self.plan, self.state, self.folder, 'review', source)
+        self.assertEqual(self.state['steps']['review']['status'], 'passed')
+
+    def test_refresh_preserves_unresolved_same_candidate_review(self):
+        fail = import_review(self.plan, self.state, self.folder, 'review', self.manifest('rework'))
+        self.state['history'].append(dict(event='refresh', prior=self.candidate, steps=self.state['steps'].copy()))
+        self.state['steps']['review'] = {'status': 'pending'}
+        self.state['steps']['github-ci'] = self.ci('ci')
+        for fields in ({}, dict(supersedes=['wrong-run'], resolution='wrong target')):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                import_review(self.plan, self.state, self.folder, 'review', self.manifest('pass', **fields))
+            self.assertEqual(self.state['steps']['review'], {'status': 'pending'})
+        source = self.manifest('pass', supersedes=[fail['run_id']],
+                               resolution='Fixture reran the checks that demonstrated the defect')
+        import_review(self.plan, self.state, self.folder, 'review', source)
+        self.assertEqual(self.state['steps']['review']['status'], 'passed')
+
+    def test_gate_and_decide_recheck_transitive_ci_evidence(self):
+        import loop
+
+        self.state['steps']['github-ci'] = self.ci('ci')
+        import_review(self.plan, self.state, self.folder, 'review', self.manifest('pass'))
+        self.state['plan_sha256'] = 'fixture-plan'
+        path = self.folder / 'state.json'
+        lock = self.folder / 'lock'
+        lock.mkdir()
+        source = self.folder / 'decision.json'
+        source.write_text(json.dumps(dict(actor='Fixture', decision='accept',
+                                         candidate_id=self.candidate['id'], step='product',
+                                         source_ref='fixture only')))
+
+        def cli(*args):
+            output = io.StringIO()
+            with redirect_stdout(output), patch.object(loop, 'load_plan', return_value=(self.plan, 'fixture-plan')), \
+                    patch.object(loop, 'git', return_value=str(lock)), patch.object(loop, 'Budget'), \
+                    patch.object(loop, 'snapshot', return_value=self.candidate), \
+                    patch.object(sys, 'argv', ['loop.py', *args, '--plan', str(self.folder / 'plan.json'),
+                                               '--state', str(self.folder)]):
+                loop.main()
+            return json.loads(output.getvalue())
+
+        path.write_text(json.dumps(self.state))
+        self.assertEqual(cli('gate')['ready'], ['product'])
+        self.state['steps']['github-ci'] = {'status': 'waiting'}
+        path.write_text(json.dumps(self.state))
+        blocked = cli('gate')
+        self.assertEqual(blocked['status'], 'environment-error')
+        self.assertNotIn('product', blocked.get('ready', []))
+        result = cli('decide', '--step', 'product', '--source', str(source),
+                     '--actor', 'Fixture', '--decision', 'accept')
+        self.assertEqual(result['status'], 'environment-error')
+        self.assertEqual(json.loads(path.read_text()), self.state)
+
+    def test_completed_review_cannot_pass_before_ci(self):
+        import loop
+
+        report = dict(candidate_id=self.candidate['id'], reviewer='fixture', decision='pass', findings=[])
+        review = self.request(self.receipt('review-run', report), step=self.plan['steps'][1])
+        self.state['running'] = dict(run_id=review['run_id'], candidate=self.candidate, step=self.plan['steps'][1])
+        with patch.object(loop, 'snapshot', return_value=self.candidate):
+            loop.finish(self.plan, self.state, self.folder)
+        result = self.state['steps']['review']
+        self.assertEqual(result['status'], 'environment-error')
+        self.assertIn('github-ci', result['review_validation_error'])
+        self.assertEqual(self.state['steps']['product'], {'status': 'pending'})
+
+    def test_scoped_budget_requires_design_for_current_failure_episode(self):
+        from task_budget import Budget, digest as episode_digest
+
+        candidate = self.candidate
+        failure = self.receipt('new-failure')
+        self.state['steps']['review'] = dict(failure, status='failed')
+        episode = episode_digest({'candidate': candidate['id'], 'runs': ['new-failure']})
+        report = dict(decision='proceed', scope_unchanged=True)
+        assessment = self.receipt('assessment', report)
+        assessment.update(receipt=str(self.folder / assessment['receipt']),
+                          episode=episode, report=report, repair_count=1)
+        budget = Budget.__new__(Budget)
+        budget.task_id = 'fixture'
+        budget.plan = dict(scope_policy='fixture', budget={'design': {'argv': []}})
+        budget.task = dict(repairs=[{'run_id': 'old-repair'}], extensions=[],
+                           observations=[assessment], designs=[dict(episode='old-episode', grant_id=None)])
+        choice = budget.choose(self.state, self.folder, ['review'], lambda record, folder: None)
+        self.assertEqual(choice['kind'], 'design')
+        self.assertEqual(choice['episode'], episode)
+        self.assertEqual(budget.task['repairs'], [{'run_id': 'old-repair'}])
+
+    def test_scoped_human_design_acceptance_is_bound_to_current_failure(self):
+        from task_budget import digest as episode_digest
+
+        failures = ['review-failure']
+        grant_id = 'fixture-grant'
+        report = dict(candidate_id=self.candidate['id'], decision='human',
+                      rationale='Confirm engineering scope', plan='Run the fixture checks',
+                      write_paths=['cross/module.ts'], evidence_runs=failures)
+        design = self.receipt('design', report)
+        episode = episode_digest({'candidate': self.candidate['id'], 'runs': failures})
+        design.update(receipt=str(self.folder / design['receipt']), report=report, grant_id=grant_id,
+                      episode=episode)
+        source = self.folder / 'authorization.json'
+        authorization = dict(actor='Fixture', task_id='fixture-task', candidate_id=self.candidate['id'],
+                             hold_run_id='design', decision='accept', resolution='In-scope fixture',
+                             source_ref='fixture instruction')
+        source.write_text(json.dumps(authorization))
+        decision = dict(**authorization, source=str(source), source_sha256=digest(source.read_bytes()))
+        grant_source = self.folder / 'grant.json'
+        grant = dict(grant_id=grant_id, task_id='fixture-task', candidate_id=self.candidate['id'],
+                     decision='resume', actor='Fixture', source_ref='fixture instruction',
+                     resolution='Fixture authorization', repair_start=0, added=5)
+        grant_source.write_text(json.dumps(grant))
+        grant = dict(**grant, source=str(grant_source), source_sha256=digest(grant_source.read_bytes()))
+        self.request(design, step=dict(kind='design', episode=episode), failure_runs=failures,
+                     budget=dict(task_id='fixture-task', grants=[grant]))
+        req = dict(repo=str(self.repo), candidate=self.candidate, failure_runs=failures,
+                   budget=dict(task_id='fixture-task', grants=[grant], designs=[design], decisions=[decision]))
+        policy = dict(write_paths=['local.ts'], scope_paths=['cross/module.ts'])
+        paths, proof = scoped_paths(policy, req, 'repair')
+        self.assertEqual(paths, ['cross/module.ts', 'local.ts'])
+        self.assertEqual(proof['design_run'], 'design')
+
+        for field, value in (('hold_run_id', 'wrong-design'), ('candidate_id', 'wrong-candidate'),
+                             ('task_id', 'wrong-task'), ('decision', 'reject')):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                tampered = dict(req['budget'], decisions=[dict(decision, **{field: value})])
+                scoped_paths(policy, dict(req, budget=tampered), 'repair')
+        with self.assertRaises(ValueError):
+            scoped_paths(policy, dict(req, failure_runs=['different-failure']), 'repair')
+        source.write_text('{}')
         with self.assertRaises(ValueError):
             scoped_paths(policy, req, 'repair')
 

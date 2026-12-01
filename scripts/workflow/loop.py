@@ -12,7 +12,10 @@ import sys
 import time
 import uuid
 
-from workflow_controls import import_review, scoped_paths
+from workflow_controls import (
+    dependency_problem, import_review, receipt_valid, review_blockers, scoped_paths,
+    validate_review_closure, verify_record,
+)
 from task_budget import Budget, validate as validate_budget_report
 
 
@@ -157,13 +160,6 @@ def invalidate(p, state, replay_work=True):
             state['steps'][s['id']] = {'status': 'pending'}
 
 
-def receipt_valid(r, folder):
-    return (all((folder / name).is_file() and sha((folder / name).read_bytes()) == expected
-                for name, expected in r.get('attachments', {}).items())
-            and all((folder / r[k]).is_file() and sha((folder / r[k]).read_bytes()) == r[k + '_sha256']
-               for k in ('stdout', 'stderr')))
-
-
 def finish(p, state, folder):
     running = state.get('running')
     if not running:
@@ -186,6 +182,7 @@ def finish(p, state, folder):
     if kind in ('check', 'review', 'assess', 'design') and current != running['candidate']:
         outcome = 'environment-error'
     report = None
+    closure = {}
     if kind == 'review' and outcome == 'passed':
         try:
             report = json.loads((folder/r['stdout']).read_text())
@@ -196,8 +193,26 @@ def finish(p, state, folder):
             if report['decision'] == 'pass' and report['findings']:
                 raise ValueError('pass requires resolved findings')
             outcome = {'pass': 'passed', 'rework': 'failed', 'human': 'awaiting-human'}[report['decision']]
-        except (ValueError, KeyError, TypeError):
+            if outcome == 'passed':
+                problem = dependency_problem(p, state, folder, step['id'])
+                if problem:
+                    raise ValueError(problem)
+                blockers = review_blockers(state, folder, step['id'])
+                if blockers and not p.get('task_id') and 'supersedes' not in report and all(
+                        not item.get('external_review_sha256') for item in blockers.values()):
+                    # Legacy, unbudgeted tasks can rerun their configured local
+                    # reviewer. Bind the new pass to what that run was asked to review.
+                    request = read(result_path.with_name('request.json'))
+                    closure = validate_review_closure(state, folder, step['id'], {
+                        'supersedes': request.get('unresolved_review_runs'),
+                        'resolution': 'The configured reviewer rechecked the same candidate.',
+                    })
+                    closure['rerun_resolution'] = True
+                else:
+                    closure = validate_review_closure(state, folder, step['id'], report)
+        except (ValueError, KeyError, OSError, TypeError) as exc:
             outcome = 'environment-error'
+            closure = {'review_validation_error': str(exc)}
     if kind in ('assess', 'design') and outcome == 'passed':
         try:
             report = json.loads((folder / r['stdout']).read_text())
@@ -212,7 +227,8 @@ def finish(p, state, folder):
         invalidate(p, state)
         state['candidate'] = current
     result = {'status': outcome, 'run_id': r['run_id'], 'candidate': current,
-              'receipt': str(result_path.relative_to(folder)), 'receipt_sha256': sha(result_path.read_bytes())}
+              'receipt': str(result_path.relative_to(folder)), 'receipt_sha256': sha(result_path.read_bytes()),
+              **closure}
     if report is not None:
         result['report' if kind in ('assess', 'design') else 'review'] = report
     state['history'].append({'step': step['id'], **result})
@@ -237,13 +253,6 @@ def finish(p, state, folder):
         state['steps'][step['id']] = result
     save(folder/'state.json', state)
     return None
-
-
-def verify_record(record, folder):
-    path = folder / record['receipt']
-    if (not path.is_file() or sha(path.read_bytes()) != record['receipt_sha256']
-            or not receipt_valid(read(path), folder)):
-        raise ValueError('failed evidence changed; reconcile before retry/assessment')
 
 
 def verify_evidence(state, folder):
@@ -281,6 +290,15 @@ def inspect(p, state, folder):
     if state.get('halt'):
         return state['halt']
     values = state['steps']
+    for step in p['steps']:
+        key = step['id']
+        if values[key]['status'] != 'passed':
+            continue
+        problem = dependency_problem(p, state, folder, key)
+        if problem:
+            return {'status': 'environment-error', 'reason': problem}
+        if step['kind'] == 'review' and review_blockers(state, folder, key):
+            return {'status': 'environment-error', 'reason': 'review has unresolved blockers: ' + key}
     for key, s in values.items():
         if s['status'] == 'environment-error':
             return {'status': 'environment-error', 'step': key}
@@ -289,11 +307,12 @@ def inspect(p, state, folder):
     if failed:
         return {'status': 'rework', 'failed': failed}
     ready = [s['id'] for s in p['steps'] if values[s['id']]['status'] == 'pending'
-             and all(values[d]['status'] == 'passed' for d in s.get('deps', []))]
+             and not dependency_problem(p, state, folder, s['id'])]
     automatic = [k for k in ready if next(s for s in p['steps'] if s['id'] == k)['kind'] != 'human']
     if automatic:
         return {'status': 'rework', 'ready': automatic, 'reason': 'automatic steps remain'}
-    blocked = [k for k, v in values.items() if v['status'] in ('awaiting-human', 'rejected')]
+    blocked = [k for k, v in values.items() if v['status'] in ('awaiting-human', 'rejected')
+               and not dependency_problem(p, state, folder, k)]
     if waiting:
         return {'status': 'environment-error', 'waiting': waiting, 'ready': blocked + ready,
                 'candidate': state['candidate'], 'reason': 'external checks pending; resume polls without repair; ready lists available human decisions'}
@@ -310,7 +329,8 @@ def worker(request_path, lock_fd):
     # Inherited flock stays held even if the coordinating process is terminated.
     req = read(request_path)
     folder = Path(request_path).parent
-    result = {'run_id': req['run_id'], 'started_at': time.time(), 'returncode': None}
+    result = {'run_id': req['run_id'], 'started_at': time.time(), 'returncode': None,
+              'request_sha256': sha(Path(request_path).read_bytes())}
     env = os.environ.copy()
     env.update({'WORKFLOW_RUN_ID': req['run_id'], 'WORKFLOW_CANDIDATE_ID': req['candidate']['id'],
                 'WORKFLOW_REQUEST': str(request_path),
@@ -353,9 +373,10 @@ def worker(request_path, lock_fd):
 def execute(p, state, folder, step, lock_fd):
     run_id = uuid.uuid4().hex
     target = folder/'runs'/run_id
-    target.mkdir(parents=True)
     request = {'run_id': run_id, 'repo': p['repo'], 'candidate': state['candidate'], 'step': step,
                'prior_failures': [h for h in state['history'] if h.get('status') not in (None, 'passed')]}
+    if step['kind'] == 'review':
+        request['unresolved_review_runs'] = sorted(review_blockers(state, folder, step['id']))
     if p.get('task_id'):
         budget = Budget(p)
         request['budget'] = budget.context()
@@ -366,9 +387,12 @@ def execute(p, state, folder, step, lock_fd):
                     scoped_paths(read(p['scope_policy']), request, 'repair')
                 except (ValueError, OSError, subprocess.CalledProcessError) as exc:
                     return {'status': 'awaiting-human', 'reason': 'technical scope preflight failed before repair reservation', 'detail': str(exc)}
-            budget.reserve_repair(run_id, state['candidate'])
+            budget.reserve_repair(run_id, state['candidate'], request['failure_runs'])
         elif step['kind'] == 'work' and not step.get('invalidate_on_change', False):
             budget.reserve_initial_work(run_id)
+    if step['kind'] == 'repair':
+        state['repairs'] += 1
+    target.mkdir(parents=True)
     save(target/'request.json', request)
     state['running'] = {'run_id': run_id, 'candidate': state['candidate'], 'step': step}
     save(folder/'state.json', state)
@@ -417,7 +441,6 @@ def run(p, state, folder, lock_fd):
                     continue
             elif state['repairs'] >= p.get('max_repairs', 0):
                 return {'status': 'awaiting-human', 'reason': 'repair budget exhausted', 'failed': result['failed']}
-            state['repairs'] += 1
             step = {'argv': p['repair']['argv'], 'timeout': p['repair'].get('timeout', 300), 'id': '__repair__', 'kind': 'repair'}
         elif result.get('ready') and result['status'] == 'rework':
             step = next(s for s in p['steps'] if s['id'] == result['ready'][0])
@@ -554,6 +577,17 @@ def main():
                                 or args.decision not in ('accept', 'reject') or source.get('candidate_id') != state['candidate']['id']
                                 or source.get('step') != args.step):
                             raise ValueError('human step is not ready for this candidate')
+                        step = next(s for s in p['steps'] if s['id'] == args.step)
+                        prior = state['steps'][args.step]
+                        if step['kind'] == 'review':
+                            review_run = prior.get('review_run', prior.get('run_id'))
+                            original = review_blockers(state, folder, args.step).get(review_run)
+                            if not original:
+                                raise ValueError('human review decision needs the original review evidence')
+                            verify_record(original, folder)
+                            decision['review_run'] = review_run
+                            if args.decision == 'accept':
+                                decision['supersedes'] = [review_run]
                         state['steps'][args.step] = {'status': 'passed' if args.decision == 'accept' else 'rejected',
                                                     'candidate': state['candidate'], **decision}
                         state['history'].append({'event': 'human-decision', 'step': args.step, **state['steps'][args.step]})

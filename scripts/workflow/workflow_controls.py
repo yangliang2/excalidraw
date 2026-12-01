@@ -5,9 +5,10 @@ Caller owns the repository lock. These checks authenticate bytes, not people.
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import time
 import uuid
+
+from task_budget import scope_design_approved, select_scope_design
 
 
 def sha(data):
@@ -38,23 +39,12 @@ def scoped_paths(policy, request, mode):
     if mode != 'repair' or not envelope:
         return allowed, record
     budget = request.get('budget', {})
-    grant = (budget.get('grants') or [{}])[-1].get('grant_id')
-    designs = [d for d in budget.get('designs', []) if d.get('grant_id') == grant]
-    if not designs:
+    design = select_scope_design(budget, request['candidate'], request.get('failure_runs'))
+    if not design:
         raise ValueError('scope adjustment requires completed design review')
-    design = designs[-1]
-    from task_budget import Budget
-    Budget.verify_control(None, design)
-    report = design['report']
-    source = json.loads(Path(design['receipt']).read_text())
-    raw_report = json.loads((Path(design['receipt']).parents[2] / source['stdout']).read_text())
-    if raw_report != report or report.get('decision') != 'proceed':
+    if not scope_design_approved(budget, design):
         raise ValueError('scope design not approved for implementation')
-    if design['candidate']['spec'] != request['candidate']['spec'] or design['candidate']['base'] != request['candidate']['base']:
-        raise ValueError('scope design specification changed')
-    subprocess.run(['git', '-C', request['repo'], 'merge-base', '--is-ancestor',
-                    design['candidate']['head'], request['candidate']['head']], check=True, capture_output=True)
-    requested = report.get('write_paths', [])
+    requested = design['report'].get('write_paths', [])
     if not isinstance(requested, list) or not all(isinstance(n, str) for n in requested):
         raise ValueError('design requires explicit filenames')
     if not set(requested) <= set(allowed + envelope):
@@ -62,6 +52,113 @@ def scoped_paths(policy, request, mode):
     added = sorted(set(requested) - set(allowed))
     record.update(added=added, design_run=design['run_id'], receipt_sha256=design['receipt_sha256'])
     return sorted(set(allowed + added)), record
+
+
+def receipt_valid(receipt, folder):
+    try:
+        for name in ('stdout', 'stderr'):
+            verified(folder / receipt[name], receipt[name + '_sha256'])
+        for name, expected in receipt.get('attachments', {}).items():
+            verified(folder / name, expected)
+    except (ValueError, KeyError, OSError):
+        return False
+    return True
+
+
+def verify_record(record, folder, step_id=None):
+    path = folder / record['receipt']
+    receipt = json.loads(verified(path, record['receipt_sha256']))
+    if receipt.get('run_id') != record['run_id'] or not receipt_valid(receipt, folder):
+        raise ValueError('run evidence changed; reconcile before retry/assessment')
+    if step_id is not None:
+        request_path = path.with_name('request.json')
+        request = json.loads(verified(request_path, receipt['request_sha256'])
+                             if 'request_sha256' in receipt else request_path.read_bytes())
+        if (request.get('run_id') != record['run_id'] or request.get('candidate') != record['candidate']
+                or request.get('step', {}).get('id') != step_id or receipt.get('returncode') != 0):
+            raise ValueError('passed receipt is not bound to this candidate and step')
+    return receipt
+
+
+def verify_review_resolution(record, folder, step_id):
+    if 'decision_source' in record:
+        source = json.loads(verified(record['decision_source'], record['source_sha256']))
+        if (source.get('step') != step_id or source.get('candidate_id') != record['candidate']['id']
+                or source.get('decision') != 'accept' or record['supersedes'] != [record['review_run']]):
+            raise ValueError('human review decision is not bound to the review')
+        return
+    receipt = verify_record(record, folder, step_id)
+    path = folder / record['receipt']
+    if record.get('external_review_sha256'):
+        manifest = path.parent / 'artifacts' / 'source.json'
+        source = json.loads(verified(manifest, record['external_review_sha256']))
+    elif record.get('rerun_resolution'):
+        request = json.loads(path.with_name('request.json').read_text())
+        if request.get('unresolved_review_runs') != record['supersedes']:
+            raise ValueError('review rerun did not cover the earlier failures')
+        return
+    else:
+        source = json.loads((folder / receipt['stdout']).read_text())
+    if (source.get('supersedes') != record['supersedes']
+            or source.get('resolution') != record['resolution']):
+        raise ValueError('review resolution differs from its recorded evidence')
+
+
+def review_blockers(state, folder, step_id):
+    blockers = {}
+    for record in state['history']:
+        if record.get('step') != step_id or record.get('candidate') != state['candidate']:
+            continue
+        if record.get('status') in ('failed', 'awaiting-human', 'rejected') and record.get('review'):
+            blockers[record['run_id']] = record
+        elif record.get('status') == 'passed' and record.get('supersedes'):
+            verify_review_resolution(record, folder, step_id)
+            for run_id in record['supersedes']:
+                blockers.pop(run_id, None)
+    return blockers
+
+
+def validate_review_closure(state, folder, step_id, source):
+    blockers = review_blockers(state, folder, step_id)
+    supersedes = source.get('supersedes', [])
+    resolution = source.get('resolution')
+    if (not isinstance(supersedes, list) or not all(isinstance(run, str) for run in supersedes)
+            or sorted(supersedes) != sorted(blockers)
+            or (blockers and (not isinstance(resolution, str) or not resolution.strip()))):
+        raise ValueError('existing blockers require explicit bound resolution and matching run IDs')
+    for record in blockers.values():
+        verify_record(record, folder)
+    return {'supersedes': supersedes, 'resolution': resolution} if blockers else {}
+
+
+def dependency_problem(plan, state, folder, step_id):
+    steps = {step['id']: step for step in plan['steps']}
+    pending = list(steps[step_id].get('deps', []))
+    visited = set()
+    while pending:
+        key = pending.pop()
+        if key in visited:
+            continue
+        visited.add(key)
+        step, record = steps[key], state['steps'].get(key, {})
+        if record.get('status') != 'passed':
+            return 'dependency is not passed: ' + key
+        try:
+            kind = step['kind']
+            if kind != 'work' and record.get('candidate') != state['candidate']:
+                raise ValueError('dependency belongs to another candidate')
+            if kind == 'human' or (kind == 'review' and 'decision_source' in record):
+                verified(record['decision_source'], record['source_sha256'])
+            elif kind == 'work':
+                verify_record(record, folder)
+            else:
+                verify_record(record, folder, key)
+            if kind == 'review' and review_blockers(state, folder, key):
+                raise ValueError('dependency review has unresolved blockers')
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            return 'invalid dependency evidence for ' + key + ': ' + str(exc)
+        pending.extend(step.get('deps', []))
+    return None
 
 
 def import_review(plan, state, folder, step_id, source):
@@ -83,12 +180,14 @@ def import_review(plan, state, folder, step_id, source):
             or not all(isinstance(f, str) and f for f in report['findings'])
             or (report['decision'] == 'pass' and report['findings'])):
         raise ValueError('invalid external review report')
-    previous = state['steps'].get(step_id, {})
-    if previous.get('status') in ('failed', 'awaiting-human', 'rejected'):
-        if (manifest.get('supersedes') != [previous.get('run_id')]
-                or not isinstance(manifest.get('resolution'), str)
-                or not manifest['resolution'].strip()):
-            raise ValueError('existing blocker requires explicit bound resolution; unrelated review cannot replace it')
+    closure = {}
+    if report['decision'] == 'pass':
+        problem = dependency_problem(plan, state, folder, step_id)
+        if problem:
+            raise ValueError(problem)
+        closure = validate_review_closure(state, folder, step_id, manifest)
+    elif manifest.get('supersedes'):
+        raise ValueError('only a passed review can resolve a blocker')
     evidence = manifest.get('evidence')
     if not isinstance(evidence, dict) or not evidence:
         raise ValueError('external review needs original execution evidence')
@@ -105,9 +204,11 @@ def import_review(plan, state, folder, step_id, source):
     (run / 'stderr.log').write_text('Imported external review; no new reviewer execution claimed.\n')
     request = {'run_id': run_id, 'repo': plan['repo'], 'candidate': state['candidate'],
                'step': step, 'external_review_source': str(Path(source).resolve())}
-    (run / 'request.json').write_text(json.dumps(request, indent=2))
+    request_path = run / 'request.json'
+    request_path.write_text(json.dumps(request, indent=2))
     receipt = {'run_id': run_id, 'returncode': 0, 'started_at': time.time(), 'finished_at': time.time(),
                'origin': 'external-review-import',
+               'request_sha256': sha(request_path.read_bytes()),
                'attachments': {str(p.relative_to(folder)): sha(p.read_bytes()) for p in artifacts.iterdir()}}
     for name in ('stdout', 'stderr'):
         p = run / (name + '.log')
@@ -118,7 +219,7 @@ def import_review(plan, state, folder, step_id, source):
     record = {'status': {'pass': 'passed', 'rework': 'failed', 'human': 'awaiting-human'}[report['decision']],
               'candidate': state['candidate'], 'run_id': run_id, 'review': report,
               'receipt': str(result_path.relative_to(folder)), 'receipt_sha256': sha(result_path.read_bytes()),
-              'external_review_sha256': identity}
+              'external_review_sha256': identity, **closure}
     # Any new external result invalidates every downstream gate, including human acceptance.
     affected = {step_id}
     while True:

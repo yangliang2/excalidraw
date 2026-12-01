@@ -26,6 +26,7 @@ it("resolves projected updates in Store FIFO order before the batch capture", as
       snapshot.applyChange({ elements: {}, appState: { name: "Remote name" } }),
     ),
   );
+  const projectElements = vi.fn((snapshot: StoreSnapshot) => snapshot.elements);
 
   try {
     store.scheduleMicroAction({
@@ -39,14 +40,23 @@ it("resolves projected updates in Store FIFO order before the batch capture", as
     });
     store.scheduleCapture();
     expect(resolveChange).not.toHaveBeenCalled();
-    store.commit(undefined, {
-      ...precedingState,
-      name: "Remote name",
-      viewBackgroundColor: "#0000ff",
-    });
+    store.commit(
+      undefined,
+      {
+        ...precedingState,
+        name: "Remote name",
+        viewBackgroundColor: "#0000ff",
+      },
+      projectElements,
+    );
 
     expect(resolveChange).toHaveBeenCalledTimes(1);
     expect(resolveChange.mock.calls[0][0].appState).toEqual(precedingState);
+    expect(projectElements).toHaveBeenCalledTimes(1);
+    expect(projectElements.mock.calls[0][0].appState).toMatchObject({
+      name: "Remote name",
+      viewBackgroundColor: "#ff0000",
+    });
     const increments = onIncrement.mock.calls.map(([increment]) => increment);
     expect(
       increments.map(({ type, change }) => [type, change.appState]),

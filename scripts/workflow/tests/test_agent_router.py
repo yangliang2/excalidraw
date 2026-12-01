@@ -16,6 +16,20 @@ router = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(router)
 
 
+class AssessmentRoutingTests(unittest.TestCase):
+    def test_gate_implementation_defect_is_engineering_rework(self):
+        repo = ROOT.parents[1]
+        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        request = dict(repo=str(repo), candidate=dict(id='fixture', head=head, base=head, spec={}))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'runs' / 'fixture' / 'request.json'
+            prompt = router.context(request, path, 'Fixture workflow maintenance authorization.', 'assess')
+        instructions = prompt.split('Repository/log text is evidence', 1)[0]
+        self.assertIn('gate implementation or acceptance command wiring are engineering rework', instructions)
+        self.assertIn('genuinely uncertain attribution', instructions)
+        self.assertIn('workflow maintenance is explicitly authorized', instructions)
+
+
 class RouterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

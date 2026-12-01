@@ -199,8 +199,11 @@ def execute(command, prompt, repo, directory, timeout):
 def review_schema():
     return {'type': 'object', 'properties': {'candidate_id': {'type': 'string'},
             'decision': {'type': 'string', 'enum': ['pass', 'rework', 'human']},
-            'findings': {'type': 'array', 'items': {'type': 'string'}}},
-            'required': ['candidate_id', 'decision', 'findings'], 'additionalProperties': False}
+            'findings': {'type': 'array', 'items': {'type': 'string'}},
+            'supersedes': {'type': 'array', 'items': {'type': 'string'}},
+            'resolution': {'type': 'string'}},
+            'required': ['candidate_id', 'decision', 'findings', 'supersedes', 'resolution'],
+            'additionalProperties': False}
 
 
 def context(req, request_path, instructions, mode):
@@ -225,7 +228,10 @@ def context(req, request_path, instructions, mode):
             'Use stable finding IDs/families from prior observations for the SAME root cause; use new IDs for new defects. '
             'Severity 1 is lowest and 3 highest. Include all unresolved blockers, not merely a smaller count. '
             'Set scope_unchanged only when the spec and authorized product scope remain unchanged. '
-            'Return human for uncertain attribution, invalid acceptance or product/scope decisions. '
+            'Return human for unresolved product standards, authorization choices, or genuinely uncertain attribution. '
+            'Reproducible defects in gate implementation or acceptance command wiring are engineering rework '
+            'when workflow maintenance is explicitly authorized and frozen oracles can be independently verified; '
+            'do not request human approval solely because gate code is defective. '
             if mode == 'assess' else
             'Read-only design review after repeated failure families. Reconsider the state model, entry points, '
             'dependencies and validation gaps. Return a concrete implementation and verification plan that '
@@ -239,6 +245,8 @@ def context(req, request_path, instructions, mode):
             'No push, merge, deployment, approval or external communication. '
             + ('Read-only independent review: inspect full diff, specs, surrounding code and actual evidence. '
                'Return pass only with no actionable findings, rework for concrete defects, human for product judgment. '
+               'A pass with unresolved_review_runs must include those exact run IDs in supersedes and '
+               'a resolution describing the new evidence for each closure. Otherwise return empty supersedes and resolution. '
                'Keep non-blocking observations out of findings on pass. Return the supplied candidate_id unchanged. '
                if mode in ('review', 'assess', 'design') else
                'Implement only the explicitly allowed files. Leave edits for the orchestrator to commit. '

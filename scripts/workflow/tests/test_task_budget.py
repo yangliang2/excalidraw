@@ -84,6 +84,29 @@ class TaskBudgetTests(unittest.TestCase):
             source_ref='explicit test fixture authorization', resolution='Continue with design first.')))
         return source
 
+    def test_scope_policy_designs_each_failure_episode(self):
+        policy = self.root / 'scope-policy.json'
+        policy.write_text(json.dumps(dict(write_paths=['attempt'], scope_paths=['other'])))
+        self.plan['scope_policy'] = str(policy)
+        self.init()
+        self.cli('run', 3)
+        ledger = self.ledger()
+        self.assertEqual(len(ledger['repairs']), 5)
+        self.assertEqual(len(ledger['designs']), 5)
+        self.assertEqual(len({d['episode'] for d in ledger['designs']}), 5)
+
+    def test_scope_extension_gets_design_before_additional_repairs(self):
+        self.assess_code = "findings=[dict(id=x,family='history',severity=2,summary=x) for x in (['a','b'] if n<5 else ['a'])]"
+        self.configure()
+        policy = self.root / 'scope-policy.json'
+        policy.write_text(json.dumps(dict(write_paths=['attempt'], scope_paths=['other'])))
+        self.plan['scope_policy'] = str(policy)
+        self.init()
+        self.assertEqual(self.cli('run', 3)['limit'], 8)
+        self.assertEqual(len(self.ledger()['repairs']), 8)
+        self.assertEqual(len(self.ledger()['designs']), 8)
+        self.assertEqual(len(self.ledger()['extensions']), 1)
+
     def test_scope_preflight_before_reservation_and_initial_design(self):
         policy = self.root / 'scope-policy.json'
         policy.write_text(json.dumps(dict(write_paths=['attempt'], scope_paths=['other'])))

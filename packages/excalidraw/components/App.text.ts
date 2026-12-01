@@ -31,6 +31,7 @@ import {
   getStickyNoteLayout,
   hitElementItself,
   isArrowElement,
+  isElbowArrow,
   isFrameLikeElement,
   isNonDeletedElement,
   isOpaqueForBinding,
@@ -69,6 +70,36 @@ type AppTextDependencies = {
   getStylesPanelMode: () => StylesPanelMode;
 };
 
+export const getShapeLabelLayout = (element: ExcalidrawElement) => ({
+  x: element.x,
+  y: element.y,
+  width: element.width,
+  height: element.height,
+  ...(isTextElement(element) && { text: element.text }),
+  ...(isArrowElement(element) && {
+    points: element.points,
+    angle: element.angle,
+    ...(isElbowArrow(element) && {
+      fixedSegments: element.fixedSegments,
+      startIsSpecial: element.startIsSpecial,
+      endIsSpecial: element.endIsSpecial,
+    }),
+  }),
+});
+
+type ShapeLabelDraftElement = {
+  layout: ReturnType<typeof getShapeLabelLayout>;
+  boundElements: ExcalidrawElement["boundElements"];
+};
+
+export const copyShapeLabelDraftElement = (element: ExcalidrawElement) => {
+  const copy = deepCopyElement(element);
+  return {
+    layout: getShapeLabelLayout(copy),
+    boundElements: copy.boundElements,
+  };
+};
+
 type ShapeLabelDraft = {
   labelId?: string;
   containerId: string;
@@ -76,7 +107,7 @@ type ShapeLabelDraft = {
   hostLabel?: ExcalidrawTextElement;
   hostHeight?: number;
   // Values before the editor's layout writes, updated only by host scene writes.
-  elements: Map<string, ExcalidrawElement>;
+  elements: Map<string, ShapeLabelDraftElement>;
 };
 
 /**
@@ -407,18 +438,25 @@ export class AppText {
           const container = this.app.scene.getNonDeletedElement(
             draft.containerId,
           );
-          const resizedFrom = (previous: ExcalidrawElement | undefined) =>
+          const resizedFrom = (
+            previous: Pick<ExcalidrawElement, "width" | "height"> | undefined,
+          ) =>
             container &&
             previous &&
-            !previous.isDeleted &&
             (container.width !== previous.width ||
               container.height !== previous.height);
           const editorResized = resizedFrom(
-            draft.elements.get(draft.containerId),
+            draft.elements.get(draft.containerId)?.layout,
           );
-          const didResize = (snapshot: StoreSnapshot) =>
-            editorResized &&
-            resizedFrom(snapshot.elements.get(draft.containerId));
+          const didResize = (snapshot: StoreSnapshot) => {
+            const committed = snapshot.elements.get(draft.containerId);
+            return (
+              editorResized &&
+              committed &&
+              !committed.isDeleted &&
+              resizedFrom(committed)
+            );
+          };
           if (isDeleted && container && editorResized) {
             updateBoundElements(container, this.app.scene, {
               renderEnvironment: this.app.renderEnvironment,
@@ -842,20 +880,20 @@ export class AppText {
       !isArrowElement(container) &&
       !isStickyNoteElement(container)
     ) {
-      const elements = new Map<string, ExcalidrawElement>([
-        [container.id, deepCopyElement(container)],
+      const elements = new Map<string, ShapeLabelDraftElement>([
+        [container.id, copyShapeLabelDraftElement(container)],
       ]);
       for (const binding of container.boundElements ?? []) {
         const bound = this.app.scene.getNonDeletedElement(binding.id);
         if (bound) {
-          elements.set(bound.id, deepCopyElement(bound));
+          elements.set(bound.id, copyShapeLabelDraftElement(bound));
           if (isArrowElement(bound)) {
             const label = getBoundTextElement(
               bound,
               this.app.scene.getNonDeletedElementsMap(),
             );
             if (label) {
-              elements.set(label.id, deepCopyElement(label));
+              elements.set(label.id, copyShapeLabelDraftElement(label));
             }
           }
         }

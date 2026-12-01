@@ -1456,3 +1456,155 @@ describe.each([CaptureUpdateAction.IMMEDIATELY, CaptureUpdateAction.NEVER])(
     );
   },
 );
+
+describe("host revisions captured by a canvas action during label editing", () => {
+  const changeBackground = () =>
+    h.app.actionManager.executeAction(actionChangeViewBackgroundColor, "api", {
+      viewBackgroundColor: red,
+    });
+
+  it.each([
+    { hostText: "", sameBatch: false, subscribe: false },
+    { hostText: "Revised by the host", sameBatch: false, subscribe: true },
+    { hostText: "", sameBatch: true, subscribe: true },
+    { hostText: "Revised by the host", sameBatch: true, subscribe: false },
+  ])(
+    "undoes local input to host text $hostText (same batch: $sameBatch)",
+    async ({ hostText, sameBatch, subscribe }) => {
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={subscribe ? onIncrement : undefined}
+        />,
+      );
+      const { container, editor, originalColor } = await openEmptyLabel();
+      const labelId = h.state.editingTextElement!.id;
+      const binding = { id: labelId, type: "text" } as const;
+      const revise = (text: string, captureUpdate: CaptureUpdateActionType) =>
+        h.app.updateScene({
+          elements: h.app.scene.getElementsIncludingDeleted().map((element) => {
+            if (element.id === labelId && element.type === "text") {
+              return newElementWith(element, { originalText: text, text });
+            }
+            return element.id === container.id
+              ? newElementWith(element, { boundElements: [binding] })
+              : element;
+          }),
+          captureUpdate,
+        });
+      act(() => revise("Published label", CaptureUpdateAction.NEVER));
+      const published = h.store.snapshot;
+      const depth = h.history.undoStack.length;
+      onIncrement.mockClear();
+      const reviseHost = () => revise(hostText, CaptureUpdateAction.EVENTUALLY);
+      if (sameBatch) {
+        act(() => {
+          reviseHost();
+          changeBackground();
+        });
+      } else {
+        act(reviseHost);
+        expect(h.app.scene.getNonDeletedElement(labelId)).toMatchObject({
+          originalText: hostText,
+        });
+        expect(h.store.snapshot.elements.get(labelId)).toMatchObject({
+          originalText: "Published label",
+        });
+        act(changeBackground);
+      }
+      expect(h.store.snapshot.elements.get(labelId)).toMatchObject({
+        originalText: hostText,
+        containerId: container.id,
+      });
+      expect(
+        h.store.snapshot.elements.get(container.id)?.boundElements,
+      ).toEqual([binding]);
+      expect(h.history.undoStack).toHaveLength(depth + 1);
+
+      const localText = "Subsequent local input";
+      updateTextEditor(editor, localText);
+      Keyboard.exitTextEditor(editor);
+      expect(h.history.undoStack).toHaveLength(depth + 2);
+      if (subscribe) {
+        const durable = onIncrement.mock.calls
+          .map(([increment]) => increment)
+          .filter(StoreIncrement.isDurable);
+        expect(durable).toHaveLength(2);
+        expect(durable[0].change.elements[labelId]).toMatchObject({
+          originalText: hostText,
+          containerId: container.id,
+        });
+        expect(durable[1].change.elements[labelId]).toMatchObject({
+          originalText: localText,
+          containerId: container.id,
+        });
+        const captured = published.applyChange(durable[0].change);
+        const submitted = captured.applyChange(durable[1].change);
+        for (const [snapshot, originalText] of [
+          [captured, hostText],
+          [submitted, localText],
+        ] as const) {
+          expect(snapshot.elements.get(labelId)).toMatchObject({
+            isDeleted: false,
+            originalText,
+            containerId: container.id,
+          });
+          expect(snapshot.elements.get(container.id)?.boundElements).toEqual([
+            binding,
+          ]);
+        }
+      }
+
+      Keyboard.undo();
+      expect(h.app.scene.getNonDeletedElement(labelId)).toMatchObject({
+        originalText: hostText,
+        containerId: container.id,
+      });
+      expect(h.state.viewBackgroundColor).toBe(red);
+      Keyboard.undo();
+      expect(h.state.viewBackgroundColor).toBe(originalColor);
+      expect(h.app.scene.getNonDeletedElement(labelId)).toMatchObject({
+        originalText: "Published label",
+      });
+      Keyboard.redo();
+      Keyboard.redo();
+      expect(h.state.viewBackgroundColor).toBe(red);
+      expect(h.app.scene.getNonDeletedElement(labelId)).toMatchObject({
+        originalText: localText,
+        containerId: container.id,
+      });
+      expect(
+        h.app.scene.getNonDeletedElement(container.id)?.boundElements,
+      ).toContainEqual(binding);
+    },
+  );
+
+  it("preserves public element mutations through empty-label resize history", async () => {
+    await render(<Excalidraw handleKeyboardGlobally />);
+    const { container, editor, expectScene } = await openEmptyLabel(10);
+    const live = () => h.app.scene.getNonDeletedElement(container.id)!;
+    const depth = h.history.undoStack.length;
+    act(() => h.app.mutateElement(live(), { opacity: 50 }));
+    expect(live().opacity).toBe(50);
+    expect(h.store.snapshot.elements.get(container.id)?.opacity).toBe(100);
+
+    act(changeBackground);
+    expect(h.store.snapshot.elements.get(container.id)).toMatchObject({
+      opacity: 50,
+      width: 10,
+      height: 10,
+    });
+    Keyboard.exitTextEditor(editor);
+    const { width, height } = live();
+    expect({ width, height }).not.toEqual({ width: 10, height: 10 });
+    expect(h.history.undoStack).toHaveLength(depth + 2);
+
+    Keyboard.undo();
+    expectScene(red);
+    expect(live().opacity).toBe(50);
+    Keyboard.redo();
+    expectScene(red, { width, height });
+    expect(live().opacity).toBe(50);
+  });
+});

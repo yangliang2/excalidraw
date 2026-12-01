@@ -392,7 +392,11 @@ import ConvertElementTypePopup, {
 import { activeConfirmDialogAtom } from "./ActiveConfirmDialog";
 import { AppArrowText } from "./App.arrowText";
 import { AppClipboard } from "./App.clipboard";
-import { AppText } from "./App.text";
+import {
+  AppText,
+  copyShapeLabelDraftElement,
+  getShapeLabelLayout,
+} from "./App.text";
 import { AppTextTool } from "./App.textTool";
 import { AppBucketFill } from "./App.bucketFill";
 import { AppToolDrag, TOOL_DRAG_PREVIEW_OPACITY } from "./App.toolDrag";
@@ -514,6 +518,25 @@ const hasElementFieldChange = (previous: unknown, next: unknown): boolean => {
 
 const isElementVersionField = (key: string) =>
   key === "version" || key === "versionNonce" || key === "updated";
+
+const mergeDraftBindings = (
+  host: ExcalidrawElement["boundElements"],
+  before: ExcalidrawElement["boundElements"],
+  after: ExcalidrawElement["boundElements"],
+  draftLabelId?: string,
+) => {
+  const keepBinding = ({ id }: { id: string }) => id !== draftLabelId;
+  const removed = { boundElements: before?.filter(keepBinding) };
+  const added = { boundElements: after?.filter(keepBinding) };
+  Delta.diffArrays(removed, added, "boundElements", ({ id }) => id);
+  const bindings = Delta.mergeArrays(
+    host,
+    added.boundElements,
+    removed.boundElements,
+    ({ id }) => id,
+  );
+  return bindings.length ? bindings : host && [];
+};
 
 const hasElementContentChange = (
   previous: ExcalidrawElement,
@@ -3285,7 +3308,7 @@ class App extends React.Component<AppProps, AppState> {
               text: previous.text,
             });
           if (authoredFieldsChangedFrom(visibleLabel)) {
-            draft.hostLabel = label;
+            draft.hostLabel = deepCopyElement(label);
           }
           capturesLabelRevision =
             !!draft.hostLabel && !authoredFieldsChangedFrom(draft.hostLabel);
@@ -3307,7 +3330,7 @@ class App extends React.Component<AppProps, AppState> {
         for (const id of relatedIds) {
           const element = previous.elements.get(id) ?? change.elements[id];
           if (element && !draft.elements.has(id)) {
-            draft.elements.set(id, deepCopyElement(element));
+            draft.elements.set(id, copyShapeLabelDraftElement(element));
           }
         }
 
@@ -3326,49 +3349,33 @@ class App extends React.Component<AppProps, AppState> {
           // Keep the host's previous value for each echoed layout field.
           const projected = { ...element };
           const incoming = normalized?.get(id) ?? element;
-          for (const key of Delta.getDifferences<ExcalidrawElement>(
-            hostElement,
-            visible,
-            true,
-          )) {
-            if (isElementVersionField(key) || key === "boundElements") {
-              continue;
-            }
-            const prop = key as keyof OrderedExcalidrawElement;
+          const visibleLayout = getShapeLabelLayout(visible);
+          const incomingLayout = getShapeLabelLayout(incoming);
+          const layout = { ...incomingLayout };
+          for (const key of Object.keys(
+            hostElement.layout,
+          ) as (keyof typeof layout)[]) {
             if (
-              hasElementFieldChange(hostElement[prop], visible[prop]) &&
-              !hasElementFieldChange(visible[prop], incoming[prop])
+              !hasElementFieldChange(visibleLayout[key], incomingLayout[key])
             ) {
-              Object.assign(projected, { [prop]: hostElement[prop] });
+              Object.assign(layout, { [key]: hostElement.layout[key] });
             }
           }
 
-          const keepBinding = ({ id }: { id: string }) => id !== labelId;
-          const removed = {
-            boundElements: visible.boundElements?.filter(keepBinding),
-          };
-          const added = {
-            boundElements: element.boundElements?.filter(keepBinding),
-          };
-          Delta.diffArrays(removed, added, "boundElements", ({ id }) => id);
-          const bindings = Delta.mergeArrays(
+          const boundElements = mergeDraftBindings(
             hostElement.boundElements,
-            added.boundElements,
-            removed.boundElements,
-            ({ id }) => id,
+            visible.boundElements,
+            element.boundElements,
+            labelId,
           );
-          Object.assign(projected, {
-            boundElements: bindings.length
-              ? bindings
-              : hostElement.boundElements && [],
-          });
+          Object.assign(projected, layout, { boundElements });
           if (
             id === draft.containerId &&
-            projected.height !== hostElement.height
+            projected.height !== hostElement.layout.height
           ) {
             draft.hostHeight = projected.height;
           }
-          draft.elements.set(id, projected);
+          draft.elements.set(id, copyShapeLabelDraftElement(projected));
           elementPatches.set(id, {
             element: projected,
             versionIncrement: element.version - visible.version,
@@ -3545,9 +3552,27 @@ class App extends React.Component<AppProps, AppState> {
     const committedLabel = labelId
       ? committed?.elements.get(labelId)
       : undefined;
-    // While editing continues, retain the revision the host already captured.
+    // A canvas capture includes the latest host revision of a published label.
     if (labelId && projected.has(labelId)) {
-      if (committedLabel) {
+      const hostLabel = draft.hostLabel;
+      if (
+        hostLabel &&
+        committedLabel &&
+        !committedLabel.isDeleted &&
+        hasElementContentChange(committedLabel, hostLabel)
+      ) {
+        const live = projected.get(labelId)!;
+        projected.set(
+          labelId,
+          newElementWith(
+            { ...hostLabel, index: live.index },
+            {
+              version: Math.max(committedLabel.version + 1, hostLabel.version),
+            },
+            true,
+          ),
+        );
+      } else if (committedLabel) {
         projected.set(labelId, committedLabel);
       } else {
         projected.delete(labelId);
@@ -3569,13 +3594,11 @@ class App extends React.Component<AppProps, AppState> {
         continue;
       }
 
-      // The host values include updates made during editing, without the
-      // container and arrow layout authored by the text editor.
+      // Keep current scene properties and remove only the editor's layout and
+      // unpublished label binding from the capture.
       const element = {
         ...live,
-        ...host,
-        index: live.index,
-        isDeleted: live.isDeleted,
+        ...host?.layout,
         boundElements: committedBinding
           ? [...(filtered ?? []), committedBinding]
           : filtered?.length === bindings?.length
@@ -3586,7 +3609,12 @@ class App extends React.Component<AppProps, AppState> {
       };
       if (previous && !hasElementContentChange(previous, element)) {
         projected.set(id, previous);
-      } else if (hasElementContentChange(live, element)) {
+      } else if (
+        hasElementContentChange(live, element) ||
+        (previous &&
+          (live.version <= previous.version ||
+            live.versionNonce === previous.versionNonce))
+      ) {
         projected.set(
           id,
           newElementWith(
@@ -5740,10 +5768,74 @@ class App extends React.Component<AppProps, AppState> {
     updates: ElementUpdate<TElement>,
     informMutation = true,
   ) => {
-    return this.scene.mutateElement(element, updates, {
-      informMutation,
+    const draft = this.text.newShapeLabelDraft;
+    const draftElement = draft?.elements.get(element.id);
+    const hostLabel =
+      draft?.hostLabel?.id === element.id ? draft.hostLabel : undefined;
+    const live = this.scene.getElement(element.id);
+    const before =
+      live === element && (draftElement || hostLabel)
+        ? deepCopyElement(live)
+        : undefined;
+    this.scene.mutateElement(element, updates, {
+      informMutation: informMutation && !before,
       isDragging: false,
     });
+    if (draft && before && live && before.version !== live.version) {
+      if (draftElement) {
+        const previous = getShapeLabelLayout(before);
+        const next = getShapeLabelLayout(live);
+        const layout = { ...draftElement.layout };
+        for (const key of Object.keys(next) as (keyof typeof next)[]) {
+          if (hasElementFieldChange(previous[key], next[key])) {
+            Object.assign(layout, { [key]: next[key] });
+          }
+        }
+        if (
+          element.id === draft.containerId &&
+          previous.height !== next.height
+        ) {
+          draft.hostHeight = next.height;
+        }
+        draft.elements.set(element.id, {
+          layout,
+          boundElements: mergeDraftBindings(
+            draftElement.boundElements,
+            before.boundElements,
+            live.boundElements,
+            draft.labelId,
+          ),
+        });
+      }
+      if (hostLabel && isTextElement(before) && isTextElement(live)) {
+        const revision = { ...hostLabel };
+        for (const key of Delta.getDifferences<ExcalidrawTextElement>(
+          before,
+          live,
+          true,
+        )) {
+          if (!isElementVersionField(key)) {
+            Object.assign(revision, {
+              [key]: live[key as keyof ExcalidrawTextElement],
+            });
+          }
+        }
+        draft.hostLabel = deepCopyElement(
+          newElementWith(
+            revision,
+            {
+              version: live.version,
+              versionNonce: live.versionNonce,
+            },
+            true,
+          ),
+        );
+      }
+      if (informMutation) {
+        this.scene.triggerUpdate();
+      }
+    }
+    return element;
   };
 
   public triggerRender = (

@@ -20,6 +20,7 @@ jobs:
         with:
           node-version: 22
           cache: yarn
+      - run: yarn install --frozen-lockfile
       - name: Verify browser check exit protocol
         id: protocol
         run: |
@@ -27,7 +28,6 @@ jobs:
           python3 scripts/browser/test_empty_text_preview_ownership.py || code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           exit "$code"
-      - run: yarn install --frozen-lockfile
       - run: yarn playwright install --with-deps chromium
       - name: Verify production empty text history
         id: production

@@ -74,6 +74,77 @@ def validate(report, mode, candidate, evidence_runs):
         raise ValueError('design review requires a concrete implementation/verification plan')
 
 
+def select_scope_design(task, candidate, failure_runs):
+    if (not isinstance(failure_runs, list) or not failure_runs
+            or not all(isinstance(run, str) and run for run in failure_runs)
+            or len(set(failure_runs)) != len(failure_runs)):
+        raise ValueError('scope adjustment requires the current failed runs')
+    runs = sorted(failure_runs)
+    episode = digest({'candidate': candidate['id'], 'runs': runs})
+    grant = (task.get('grants') or [None])[-1]
+    grant_id = grant['grant_id'] if grant else None
+    if grant:
+        source = bound_source(grant)
+        if (source.get('grant_id') != grant_id or source.get('task_id') != task['task_id']
+                or source.get('decision') != 'resume'):
+            raise ValueError('scope grant is not bound to the task')
+    design = next((record for record in reversed(task.get('designs', []))
+                   if record.get('grant_id') == grant_id and record.get('episode') == episode
+                   and record.get('candidate') == candidate), None)
+    if design is None:
+        return None
+
+    Budget.verify_control(design)
+    path = Path(design['receipt'])
+    receipt = json.loads(path.read_text())
+    raw_report = json.loads((path.parents[2] / receipt['stdout']).read_text())
+    request_data = path.with_name('request.json').read_bytes()
+    if ('request_sha256' in receipt
+            and hashlib.sha256(request_data).hexdigest() != receipt['request_sha256']):
+        raise ValueError('scope design execution request changed')
+    request = json.loads(request_data)
+    request_budget = request.get('budget', {})
+    request_grant = (request_budget.get('grants') or [{}])[-1]
+    if (receipt.get('run_id') != design['run_id'] or receipt.get('returncode') != 0
+            or design.get('status') != 'passed' or raw_report != design['report']
+            or request.get('run_id') != design['run_id'] or request.get('candidate') != candidate
+            or request.get('step', {}).get('kind') != 'design'
+            or request['step'].get('episode') != episode or request.get('failure_runs') != runs
+            or request_grant.get('grant_id') != grant_id
+            or (grant and request_grant.get('source_sha256') != grant['source_sha256'])
+            or request_budget.get('task_id') != task.get('task_id')):
+        raise ValueError('scope design does not match its verified execution')
+    validate(raw_report, 'design', candidate, runs)
+    return design
+
+
+def bound_source(record):
+    path = Path(record['source'])
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != record['source_sha256']:
+        raise ValueError('scope authorization source changed')
+    source = json.loads(data)
+    if not isinstance(source, dict) or any(record.get(key) != value for key, value in source.items()):
+        raise ValueError('scope authorization differs from its source')
+    return source
+
+
+def scope_design_approved(task, design):
+    if design['report']['decision'] == 'proceed':
+        return True
+    for decision in task.get('decisions', []):
+        if decision.get('hold_run_id') != design['run_id']:
+            continue
+        source = bound_source(decision)
+        if (source.get('hold_run_id') == design['run_id'] and source.get('decision') == 'accept'
+                and source.get('task_id') == task['task_id']
+                and source.get('candidate_id') == design['candidate']['id']
+                and all(isinstance(source.get(key), str) and source[key].strip()
+                        for key in ('actor', 'source_ref', 'resolution'))):
+            return True
+    return False
+
+
 class Budget:
     def __init__(self, plan):
         self.plan = plan
@@ -166,11 +237,16 @@ class Budget:
         return {'status': 'rework', 'reason': 'continuation authorized; design review required before repair',
                 'historical_repairs': spent, 'limit': spent + BASE_REPAIRS}
 
-    def reserve_repair(self, run_id, candidate):
+    def reserve_repair(self, run_id, candidate, failure_runs=None):
         start, limit, grant = self.allowance()
         if self.pending_hold():
             raise ValueError('unresolved budget decision')
-        if grant:
+        if self.plan.get('scope_policy'):
+            task = self.context()
+            design = select_scope_design(task, candidate, failure_runs)
+            if not design or not scope_design_approved(task, design):
+                raise ValueError('scope design not approved for implementation')
+        elif grant:
             designs = [x for x in self.task['designs'] if x.get('grant_id') == grant['grant_id']]
             if not designs:
                 raise ValueError('continuation requires design review before repair')
@@ -199,7 +275,13 @@ class Budget:
         if (report['decision'] == 'human' or not report['scope_unchanged']) and not self.resolved(current['run_id']):
             return {'status': 'awaiting-human', 'reason': 'assessment requires scope/product decision'}
         index = observations.index(current)
-        if (grant or self.plan.get('scope_policy')) and not any(x.get('grant_id') == (grant['grant_id'] if grant else None) for x in self.task['designs']):
+        scope_policy = self.plan.get('scope_policy')
+        task = self.context() if scope_policy else None
+        scoped_design = select_scope_design(task, state['candidate'], runs) if task is not None else None
+        if len(self.task['repairs']) < limit and (
+                (scope_policy and scoped_design is None)
+                or (not scope_policy and grant
+                    and not any(x.get('grant_id') == grant['grant_id'] for x in self.task['designs']))):
             return self.control_step('design', episode)
         if index:
             previous = observations[index - 1]
@@ -211,10 +293,14 @@ class Budget:
             if (repeated and current['repair_count'] > previous['repair_count']
                     and (last_design_round < 0 or current['repair_count'] - last_design_round >= 2)):
                 return self.control_step('design', episode)
-        design = next((x for x in reversed(self.task['designs']) if x['episode'] == episode), None)
+        design = scoped_design if scope_policy else next(
+            (x for x in reversed(self.task['designs']) if x['episode'] == episode), None)
         if design:
-            self.verify_control(design)
-            if design['report']['decision'] == 'human' and not self.resolved(design['run_id']):
+            if not scope_policy:
+                self.verify_control(design)
+            approved = (scope_design_approved(task, design) if task is not None
+                        else design['report']['decision'] != 'human' or self.resolved(design['run_id']))
+            if not approved:
                 return {'status': 'awaiting-human', 'reason': 'design review requires product decision'}
         spent = len(self.task['repairs'])
         if spent >= limit:
@@ -233,12 +319,15 @@ class Budget:
                     self.task['extensions'].append({'from_run': prior['run_id'], 'to_run': current['run_id'],
                         'grant_id': grant['grant_id'] if grant else None, 'added': EXTRA_REPAIRS, 'reason': 'strict subset of blocker IDs, no severity/scope growth, complete checks/reviews'})
                     self.save()
+                    if self.plan.get('scope_policy') and design is None:
+                        return self.control_step('design', episode)
                     return {'kind': 'repair'}
             return {'status': 'awaiting-human', 'reason': 'requirement repair budget exhausted; no evidenced convergence',
                     'repairs': spent, 'limit': limit}
         return {'kind': 'repair'}
 
-    def verify_control(self, record):
+    @staticmethod
+    def verify_control(record):
         path = Path(record['receipt'])
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != record['receipt_sha256']:
             raise ValueError('budget assessment/design receipt changed')

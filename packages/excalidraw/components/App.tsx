@@ -439,6 +439,7 @@ import { findShapeByKey, TOGGLE_TOOLS } from "./Tools";
 
 import UnlockPopup from "./UnlockPopup";
 
+import type { RestoredDataState } from "../data/restore";
 import type { ExcalidrawLibraryIds } from "../data/types";
 
 import type {
@@ -5314,12 +5315,12 @@ class App extends React.Component<AppProps, AppState> {
     const { duplicatedElements } = duplication;
     let { nextElements } = duplication;
     const { editingTextElement } = this.state;
-    const submitText = this.text.textWysiwygSubmitHandler;
-    if (
-      submitText &&
+    const submitLabel =
       editingTextElement &&
       this.text.isEditingNewShapeLabel(editingTextElement.id)
-    ) {
+        ? this.text.textWysiwygSubmitHandler
+        : null;
+    if (submitLabel) {
       // Submit only after the host accepts insertion. Keep the approved order
       // and incorporate submission changes into any existing elements that
       // the host returned as new objects.
@@ -5331,7 +5332,7 @@ class App extends React.Component<AppProps, AppState> {
         }
       }
 
-      submitText();
+      submitLabel();
       nextElements = nextElements.map((element) => {
         const submitted = this.scene.getElement(element.id);
         if (!submitted || submitted === element) {
@@ -5367,6 +5368,22 @@ class App extends React.Component<AppProps, AppState> {
       });
     }
 
+    const insert = () =>
+      this.applyPastedOrLibraryElements(nextElements, duplicatedElements, opts);
+    if (submitLabel) {
+      // The label has its own history entry. Commit the insertion before input
+      // responding to the new scene can undo the label instead.
+      flushSync(insert);
+    } else {
+      insert();
+    }
+  };
+
+  private applyPastedOrLibraryElements(
+    nextElements: readonly ExcalidrawElement[],
+    duplicatedElements: readonly NonDeletedExcalidrawElement[],
+    opts: { files: BinaryFiles | null; fit?: SetViewportOptions["fit"] },
+  ) {
     this.scene.replaceAllElements(nextElements);
 
     duplicatedElements.forEach((newElement) => {
@@ -5440,7 +5457,7 @@ class App extends React.Component<AppProps, AppState> {
         offsets: { ui: true },
       });
     }
-  };
+  }
 
   setAppState: React.Component<any, AppState>["setState"] = (
     state,
@@ -5600,13 +5617,26 @@ class App extends React.Component<AppProps, AppState> {
     this.setState({ toast });
   };
 
-  private showSceneReplacedToast() {
-    this.setToast({
-      message: t("fileDrop.replacedToast", {
-        shortcut: getShortcutKey("CtrlOrCmd+Z"),
-      }),
-      closable: true,
-      duration: 8000,
+  private replaceSceneFromFile(
+    scene: RestoredDataState,
+    showUndoToast = false,
+  ) {
+    this.syncActionResult({
+      ...scene,
+      appState: showUndoToast
+        ? {
+            ...scene.appState,
+            toast: {
+              message: t("fileDrop.replacedToast", {
+                shortcut: getShortcutKey("CtrlOrCmd+Z"),
+              }),
+              closable: true,
+              duration: 8000,
+            },
+          }
+        : scene.appState,
+      replaceFiles: true,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     });
   }
 
@@ -11631,12 +11661,7 @@ class App extends React.Component<AppProps, AppState> {
             });
             return;
           }
-          this.syncActionResult({
-            ...scene,
-            replaceFiles: true,
-            captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-          });
-          this.showSceneReplacedToast();
+          this.replaceSceneFromFile(scene, true);
           return;
         }
       }
@@ -11698,9 +11723,10 @@ class App extends React.Component<AppProps, AppState> {
       const { file, fileHandle } = fileItems[0];
       if (file) {
         // Attempt to parse an excalidraw/excalidrawlib file
-        if (await this.loadFileToCanvas(file, fileHandle, insertPosition)) {
-          this.showSceneReplacedToast();
-        }
+        await this.loadFileToCanvas(file, fileHandle, {
+          insertPosition,
+          showUndoToast: true,
+        });
       }
     }
 
@@ -11731,7 +11757,13 @@ class App extends React.Component<AppProps, AppState> {
   loadFileToCanvas = async (
     file: File,
     fileHandle: FileSystemFileHandle | null,
-    insertPosition?: { clientX: number; clientY: number },
+    {
+      insertPosition,
+      showUndoToast,
+    }: {
+      insertPosition?: { clientX: number; clientY: number };
+      showUndoToast?: boolean;
+    } = {},
   ) => {
     file = await normalizeFile(file);
     try {
@@ -11780,11 +11812,7 @@ class App extends React.Component<AppProps, AppState> {
           });
           return;
         }
-        this.syncActionResult({
-          ...ret.data,
-          replaceFiles: true,
-          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-        });
+        this.replaceSceneFromFile(ret.data, showUndoToast);
         return true;
       } else if (ret.type === MIME_TYPES.excalidrawlib) {
         await this.library

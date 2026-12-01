@@ -7,6 +7,8 @@ import {
   type CaptureUpdateActionType,
 } from "@excalidraw/element";
 
+import type { ExcalidrawElement } from "@excalidraw/element/types";
+
 import { actionChangeViewBackgroundColor } from "../actions/actionCanvas";
 import { actionLoadScene } from "../actions/actionExport";
 import * as filesystem from "../data/filesystem";
@@ -22,9 +24,14 @@ const { h } = window;
 const red = "#ff0000";
 const blue = "#0000ff";
 
-const dropScene = (file: File) => {
+const dropScene = (file: File, shiftKey = false) => {
   const canvas = GlobalTestState.interactiveCanvas;
-  const event = new h.app.ownerWindow.MouseEvent("drop", { bubbles: true });
+  const event = new h.app.ownerWindow.MouseEvent("drop", {
+    bubbles: true,
+    clientX: 350,
+    clientY: 350,
+    shiftKey,
+  });
   Object.defineProperty(event, "dataTransfer", {
     value: {
       types: ["Files"],
@@ -34,6 +41,197 @@ const dropScene = (file: File) => {
   });
   fireEvent(canvas, event);
 };
+
+const dropSceneAndUndoAtFirstUpdate = async <T,>(
+  file: File,
+  type: ExcalidrawElement["type"],
+  observe: (element: ExcalidrawElement) => T,
+  shiftKey = false,
+) => {
+  // The first element notification precedes any later task that could hide
+  // a gap between the scene update and its React/Store commit.
+  const firstUpdate = new Promise<T>((resolve) => {
+    const unsubscribe = h.app.scene.onUpdate(() => {
+      const element = h.app.scene
+        .getNonDeletedElements()
+        .find((element) => element.type === type);
+      if (!element) {
+        return;
+      }
+      unsubscribe();
+      h.app.ownerWindow.queueMicrotask(() => {
+        const observation = observe(element);
+        Keyboard.undo();
+        resolve(observation);
+      });
+    });
+  });
+  await act(async () => {
+    dropScene(file, shiftKey);
+    await firstUpdate;
+  });
+  return firstUpdate;
+};
+
+const ellipseSceneFile = () =>
+  new h.app.ownerWindow.File(
+    [
+      serializeAsJSON(
+        [API.createElement({ type: "ellipse", id: "loaded" })],
+        { ...h.state, viewBackgroundColor: red },
+        {},
+        "local",
+      ),
+    ],
+    "scene.excalidraw",
+    { type: MIME_TYPES.json },
+  );
+
+it.each(["excalidraw", "png", "svg"])(
+  "commits the dropped %s replacement with its Undo toast",
+  async (extension) => {
+    await render(<Excalidraw handleKeyboardGlobally />);
+    const originalColor = h.state.viewBackgroundColor;
+    const original = UI.createElement("rectangle", {
+      x: 200,
+      y: 200,
+      width: 30,
+      height: 30,
+    });
+    const depth = h.history.undoStack.length;
+    const isSceneFile = extension === "excalidraw";
+    const file = isSceneFile
+      ? ellipseSceneFile()
+      : await API.loadFile(`./fixtures/smiley_embedded_v2.${extension}`);
+    const observation = await dropSceneAndUndoAtFirstUpdate(
+      file,
+      isSceneFile ? "ellipse" : "text",
+      (element) => ({
+        id: element.id,
+        toast: h.state.toast?.message,
+        color: h.state.viewBackgroundColor,
+        committedColor: h.store.snapshot.appState.viewBackgroundColor,
+        committed: h.store.snapshot.elements.get(element.id)?.isDeleted,
+        depth: h.history.undoStack.length,
+      }),
+    );
+    expect(observation).toMatchObject({
+      toast: expect.stringMatching(/^Content replaced\. .+Z to undo$/),
+      committed: false,
+      committedColor: isSceneFile ? red : observation.color,
+      depth: depth + 1,
+    });
+    if (isSceneFile) {
+      expect(observation.color).toBe(red);
+    }
+    expect(h.app.scene.getNonDeletedElements().map(({ id }) => id)).toEqual([
+      original.id,
+    ]);
+    expect(h.state.viewBackgroundColor).toBe(originalColor);
+    Keyboard.redo();
+    expect(h.app.scene.getNonDeletedElements().map(({ id }) => id)).toEqual([
+      observation.id,
+    ]);
+    expect(h.state.viewBackgroundColor).toBe(observation.color);
+  },
+);
+
+it.each([
+  { input: "", size: 10, labelEntries: 1 },
+  { input: "Draft label", size: 10, labelEntries: 1 },
+  { input: "", size: 200, labelEntries: 0 },
+])(
+  "commits Shift-drop before Undo with label $input on a $size px shape",
+  async ({ input, size, labelEntries }) => {
+    const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+    await render(
+      <Excalidraw
+        handleKeyboardGlobally
+        onIncrement={input ? onIncrement : undefined}
+      />,
+    );
+    const { container, editor, expectScene, originalColor } =
+      await openEmptyLabel(size);
+    if (input) {
+      updateTextEditor(editor, input);
+    }
+    const labelId = h.state.editingTextElement!.id;
+    const before = h.store.snapshot;
+    const depth = h.history.undoStack.length;
+    onIncrement.mockClear();
+    const observation = await dropSceneAndUndoAtFirstUpdate(
+      ellipseSceneFile(),
+      "ellipse",
+      (element) => ({
+        id: element.id,
+        editorConnected: editor.isConnected,
+        editing: h.state.editingTextElement,
+        selected: h.state.selectedElementIds,
+        color: h.state.viewBackgroundColor,
+        snapshot: h.store.snapshot,
+        depth: h.history.undoStack.length,
+        durable: onIncrement.mock.calls
+          .map(([increment]) => increment)
+          .filter(StoreIncrement.isDurable),
+      }),
+      true,
+    );
+    const live = (id: string) => h.app.scene.getNonDeletedElement(id);
+    const expectSubmittedLabel = () => {
+      if (input) {
+        expect(live(labelId)).toMatchObject({
+          originalText: input,
+          containerId: container.id,
+        });
+      } else {
+        expect(live(labelId)).toBeNull();
+      }
+      expect(live(container.id)?.boundElements ?? []).toEqual(
+        input ? [{ id: labelId, type: "text" }] : [],
+      );
+    };
+
+    expect(observation).toMatchObject({
+      editorConnected: false,
+      editing: null,
+      selected: { [observation.id]: true },
+      color: originalColor,
+      depth: depth + labelEntries + 1,
+    });
+    expect(observation.snapshot.elements.get(observation.id)?.isDeleted).toBe(
+      false,
+    );
+    expect(live(observation.id)).toBeNull();
+    expectSubmittedLabel();
+    expect(h.state.viewBackgroundColor).toBe(originalColor);
+    if (input) {
+      expect(observation.durable).toHaveLength(2);
+      const [label, insertion] = observation.durable;
+      const submitted = before.applyChange(label.change);
+      expect(submitted.elements.get(observation.id)).toBeUndefined();
+      const inserted = submitted.applyChange(insertion.change);
+      expect(inserted.elements.get(observation.id)?.isDeleted).toBe(false);
+      expect(inserted.elements.get(labelId)).toMatchObject({
+        isDeleted: false,
+        originalText: input,
+        containerId: container.id,
+      });
+      expect(inserted.elements.get(container.id)?.boundElements).toEqual([
+        { id: labelId, type: "text" },
+      ]);
+    }
+
+    Keyboard.redo();
+    expect(live(observation.id)?.type).toBe("ellipse");
+    expect(h.state.selectedElementIds).toEqual({ [observation.id]: true });
+    expectSubmittedLabel();
+    Keyboard.undo();
+    if (labelEntries) {
+      Keyboard.undo();
+      expectScene(originalColor);
+    }
+  },
+);
 
 describe.each(["drop", "Open File"] as const)(
   "scene replacement via %s",

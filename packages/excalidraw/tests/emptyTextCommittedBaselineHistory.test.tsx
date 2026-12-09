@@ -3356,7 +3356,152 @@ describe("concurrent insertion edits", () => {
     },
   );
 
-  it.each(["competing label", "cleared slot", "unchanged slot"] as const)(
+  it.each([
+    {
+      name: "approved revival",
+      deleted: true,
+      approved: { isDeleted: false },
+      inserted: [false, 100],
+    },
+    {
+      name: "later soft deletion",
+      approved: { opacity: 60 },
+      host: { isDeleted: true },
+      inserted: [true, 100],
+    },
+    {
+      name: "later field edit",
+      approved: { isDeleted: true },
+      host: { opacity: 80 },
+      inserted: [false, 80],
+    },
+    {
+      name: "approved soft deletion",
+      approved: { isDeleted: true },
+      inserted: [true, 100],
+    },
+    {
+      name: "approved soft deletion after a host version echo",
+      approved: { isDeleted: true },
+      host: { opacity: 100 },
+      inserted: [true, 100],
+    },
+    {
+      name: "approval omitted before later field edit",
+      host: { opacity: 80 },
+      inserted: [false, 80],
+    },
+    {
+      name: "later hard removal of a tombstone",
+      deleted: true,
+      approved: { isDeleted: false },
+      remove: true,
+      inserted: [undefined, 100],
+    },
+    {
+      name: "later revival and field edit",
+      deleted: true,
+      approved: { isDeleted: false, opacity: 60 },
+      host: { isDeleted: false, opacity: 80 },
+      inserted: [false, 80],
+    },
+  ])(
+    "merges element lifetime ($name)",
+    async ({ deleted = false, approved, host, remove, inserted }) => {
+      const existing = newElementWith<ExcalidrawElement>(
+        API.createElement({ type: "diamond", x: 500, y: 150 }),
+        { isDeleted: deleted },
+      );
+      let draftId = "";
+      let hostApplied = false;
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onDuplicate={(elements) =>
+            approved
+              ? elements.map((el) =>
+                  el.id === existing.id ? newElementWith(el, approved) : el,
+                )
+              : elements.filter(({ id }) => id !== existing.id)
+          }
+          onChange={(elements, state) => {
+            if (
+              (!host && !remove) ||
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, draftId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            const latest = h.app.scene.getElementsIncludingDeleted();
+            h.app.api.updateScene({
+              elements: remove
+                ? latest.filter(({ id }) => id !== existing.id)
+                : latest.map((el) =>
+                    el.id === existing.id
+                      ? newElementWith(el, host!, true)
+                      : el,
+                  ),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+        />,
+      );
+      act(() =>
+        h.app.api.updateScene({
+          elements: [existing],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        }),
+      );
+      const { editor } = await openEmptyLabel(10);
+      draftId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      const inspect = (elements: readonly ExcalidrawElement[]) => {
+        const element = elements.find(({ id }) => id === existing.id);
+        return element && [element.isDeleted, element.opacity];
+      };
+      const depth = h.history.undoStack.length;
+      const first = await dropSceneAndUndoAtFirstUpdate(
+        ellipseSceneFile(),
+        "ellipse",
+        ({ id }) => ({
+          result: observeBoth(inspect),
+          editing: h.state.editingTextElement,
+          depth: h.history.undoStack.length,
+          selected: h.state.selectedElementIds[id],
+        }),
+        true,
+      );
+      const undone = observeBoth(inspect);
+      Keyboard.redo();
+      const redone = observeBoth(inspect);
+      const before = [host?.isDeleted ?? deleted, host?.opacity ?? 100];
+      expect(hostApplied).toBe(Boolean(host || remove));
+      expect(first).toMatchObject({
+        editing: null,
+        depth: depth + 2,
+        selected: true,
+      });
+      if (remove) {
+        // The Store keeps a tombstone even when the host removes the element.
+        expect(undone).toEqual({ scene: undefined, store: [true, 100] });
+        expect(first.result).toEqual(undone);
+        expect(redone).toEqual(undone);
+      } else {
+        expectBoth(undone, before);
+        expectBoth(first.result, inserted);
+        expectBoth(redone, inserted);
+      }
+    },
+  );
+
+  it.each([
+    "competing label",
+    "competing label after approved omission",
+    "competing label after approved soft deletion",
+    "cleared slot",
+    "unchanged slot",
+  ] as const)(
     "honors the container text slot during insertion (%s)",
     async (scenario) => {
       let target = "";
@@ -3403,14 +3548,29 @@ describe("concurrent insertion edits", () => {
           }
           return el;
         });
-      const initialOwner = scenario === "competing label" ? null : original.id;
+      const initialOwner = scenario.startsWith("competing label")
+        ? null
+        : original.id;
       const hostOwner = scenario === "cleared slot" ? null : original.id;
       const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
       await render(
         <Excalidraw
           handleKeyboardGlobally
           onIncrement={onIncrement}
-          onDuplicate={(elements) => setOwner(elements, approved.id)}
+          onDuplicate={(elements) => {
+            const planned = setOwner(elements, approved.id);
+            if (scenario === "competing label after approved omission") {
+              return planned.filter(({ id }) => id !== original.id);
+            }
+            if (scenario === "competing label after approved soft deletion") {
+              return planned.map((el) =>
+                el.id === original.id
+                  ? newElementWith(el, { isDeleted: true })
+                  : el,
+              );
+            }
+            return planned;
+          }}
           onChange={(elements, state) => {
             if (
               hostApplied ||

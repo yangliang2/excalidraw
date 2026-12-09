@@ -553,6 +553,53 @@ const hasElementContentChange = (
     );
   });
 
+const getInsertionTextContainer = (
+  label: ExcalidrawElement | undefined,
+  scene: ReadonlyMap<string, ExcalidrawElement>,
+) => {
+  if (
+    !label ||
+    label.isDeleted ||
+    !isTextElement(label) ||
+    !label.containerId
+  ) {
+    return null;
+  }
+  const container = scene.get(label.containerId);
+  return container && !container.isDeleted && isTextBindableContainer(container)
+    ? container
+    : null;
+};
+
+const getInsertionTextOwners = (
+  scene: ReadonlyMap<string, ExcalidrawElement>,
+) => {
+  const owners = new Map<string, string>();
+  for (const label of scene.values()) {
+    const container = getInsertionTextContainer(label, scene);
+    if (!container) {
+      continue;
+    }
+    const owner = owners.get(container.id);
+    if (owner === undefined || label.id < owner) {
+      owners.set(container.id, label.id);
+    }
+  }
+  for (const containerId of owners.keys()) {
+    const owner = scene
+      .get(containerId)
+      ?.boundElements?.find(
+        ({ type, id }) =>
+          type === "text" &&
+          getInsertionTextContainer(scene.get(id), scene)?.id === containerId,
+      );
+    if (owner) {
+      owners.set(containerId, owner.id);
+    }
+  }
+  return owners;
+};
+
 // Merge relative order only within ranges whose membership changed in either
 // reorder. Shared boundaries keep independent moves out of the same comparison.
 const mergeInsertionOrder = (
@@ -5476,14 +5523,37 @@ class App extends React.Component<AppProps, AppState> {
     const approvedById = arrayToMap(approved);
     const latest = this.scene.getElementsIncludingDeleted();
     const latestById = this.scene.getElementsMapIncludingDeleted();
+    const textOwners = {
+      before: getInsertionTextOwners(beforeById),
+      approved: getInsertionTextOwners(approvedById),
+      latest: getInsertionTextOwners(latestById),
+    };
+    const hostTextChanges = new Set<string>();
+    for (const [containerId, labelId] of textOwners.latest) {
+      if (textOwners.before.get(containerId) !== labelId) {
+        hostTextChanges.add(containerId);
+        hostTextChanges.add(labelId);
+      }
+    }
+
     const next = latest.flatMap<ExcalidrawElement>((live) => {
       const before = beforeById.get(live.id);
       const planned = approvedById.get(live.id);
-      if (!before || live.isDeleted) {
+      // A later deletion wins. A preexisting tombstone can still be revived.
+      if (
+        !before ||
+        (live.isDeleted && (!before.isDeleted || planned?.isDeleted !== false))
+      ) {
         return [live];
       }
+
+      // Omission and soft deletion use the same conflict rule. Version
+      // echoes alone do not preserve an element against an approved deletion.
+      const hostKeptElement =
+        (!planned || planned.isDeleted) &&
+        (hostTextChanges.has(live.id) || hasElementContentChange(before, live));
       if (!planned) {
-        return hasElementContentChange(before, live) ? [live] : [];
+        return hostKeptElement ? [live] : [];
       }
 
       const updates: Mutable<ElementUpdate<ExcalidrawElement>> = {};
@@ -5492,6 +5562,7 @@ class App extends React.Component<AppProps, AppState> {
         if (
           isElementVersionField(key) ||
           key === "index" ||
+          (key === "isDeleted" && planned.isDeleted && hostKeptElement) ||
           !hasElementFieldChange(before[field], planned[field])
         ) {
           continue;
@@ -5576,6 +5647,7 @@ class App extends React.Component<AppProps, AppState> {
       beforeById,
       approvedById,
       latestById,
+      textOwners,
       movedIds,
     );
     const moved = arrayToMap(consistent.filter(({ id }) => movedIds.has(id)));
@@ -5605,6 +5677,11 @@ class App extends React.Component<AppProps, AppState> {
     beforeById: ReadonlyMap<string, ExcalidrawElement>,
     approvedById: ReadonlyMap<string, ExcalidrawElement>,
     latestById: ReadonlyMap<string, ExcalidrawElement>,
+    textOwners: {
+      before: ReadonlyMap<string, string>;
+      approved: ReadonlyMap<string, string>;
+      latest: ReadonlyMap<string, string>;
+    },
     movedIds: Set<string>,
   ) {
     const byId = arrayToMap(elements);
@@ -5649,67 +5726,34 @@ class App extends React.Component<AppProps, AppState> {
 
     // The two proposals can assign different labels to the same text slot.
     // Resolve ownership before rebuilding backlinks or moving bound labels.
-    const getTextContainer = (
-      label: ExcalidrawElement | undefined,
-      scene: ReadonlyMap<string, ExcalidrawElement>,
-    ) => {
-      if (
-        !label ||
-        label.isDeleted ||
-        !isTextElement(label) ||
-        !label.containerId
-      ) {
-        return null;
-      }
-      const container = scene.get(label.containerId);
-      return container &&
-        !container.isDeleted &&
-        isTextBindableContainer(container)
-        ? container
-        : null;
-    };
-    const textClaims = new Map<string, Set<string>>();
+    const textClaims = new Map<string, string[]>();
     for (const label of elements) {
-      const container = getTextContainer(label, byId);
-      if (container && !textClaims.has(container.id)) {
-        textClaims.set(container.id, new Set());
-      }
-    }
-    for (const scene of [beforeById, approvedById, latestById, byId]) {
-      for (const label of scene.values()) {
-        const container = getTextContainer(label, scene);
-        if (container) {
-          textClaims.get(container.id)?.add(label.id);
-        }
+      const container = getInsertionTextContainer(label, byId);
+      if (container) {
+        const claims = textClaims.get(container.id) ?? [];
+        claims.push(label.id);
+        textClaims.set(container.id, claims);
       }
     }
     const detachedLabels = new Set<string>();
-    for (const [containerId, claims] of textClaims) {
-      const ids = [...claims].sort();
-      const getClaims = (scene: ReadonlyMap<string, ExcalidrawElement>) =>
-        ids.filter(
-          (id) => getTextContainer(scene.get(id), scene)?.id === containerId,
-        );
-      const getOwner = (
-        scene: ReadonlyMap<string, ExcalidrawElement>,
-        candidates: readonly string[],
-      ) =>
-        scene
-          .get(containerId)
-          ?.boundElements?.find(
-            ({ type, id }) => type === "text" && candidates.includes(id),
-          )?.id ?? candidates[0];
-      const mergedClaims = getClaims(byId);
-      const before = getOwner(beforeById, getClaims(beforeById));
-      const approved = getOwner(approvedById, getClaims(approvedById));
-      const latest = getOwner(latestById, getClaims(latestById));
+    const containers = new Set([
+      ...textOwners.before.keys(),
+      ...textOwners.approved.keys(),
+      ...textOwners.latest.keys(),
+      ...textClaims.keys(),
+    ]);
+    for (const containerId of containers) {
+      const mergedClaims = textClaims.get(containerId) ?? [];
+      const before = textOwners.before.get(containerId);
+      const approved = textOwners.approved.get(containerId);
+      const latest = textOwners.latest.get(containerId);
       if (
         before === approved &&
         before === latest &&
         !mergedClaims.some(
           (id) =>
             affected.text.has(id) ||
-            getTextContainer(beforeById.get(id), beforeById)?.id !==
+            getInsertionTextContainer(beforeById.get(id), beforeById)?.id !==
               containerId,
         )
       ) {
@@ -5719,7 +5763,7 @@ class App extends React.Component<AppProps, AppState> {
       const slotWasCleared = before !== undefined && preferred === undefined;
       const owner = slotWasCleared
         ? undefined
-        : mergedClaims.find((id) => id === preferred) ?? mergedClaims[0];
+        : mergedClaims.find((id) => id === preferred) ?? mergedClaims.sort()[0];
       for (const id of mergedClaims) {
         affected.text.add(id);
         if (id !== owner) {
@@ -5763,7 +5807,7 @@ class App extends React.Component<AppProps, AppState> {
       if (isTextElement(next)) {
         const container = detachedLabels.has(next.id)
           ? null
-          : getTextContainer(next, byId);
+          : getInsertionTextContainer(next, byId);
         const outOfOrder =
           container && positions.get(container.id)! > positions.get(next.id)!;
         if (

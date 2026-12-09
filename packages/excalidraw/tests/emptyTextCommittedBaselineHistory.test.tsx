@@ -2567,3 +2567,469 @@ describe("PR16 matrix: bound label and host writes", () => {
     },
   );
 });
+
+describe("concurrent insertion edits", () => {
+  const labelText = "Label ready to submit";
+  const addShape = (x: number) =>
+    UI.createElement("diamond", {
+      x,
+      y: 150,
+      width: 25,
+      height: 25,
+    });
+  const observeBoth = <T,>(
+    get: (elements: readonly ExcalidrawElement[]) => T,
+  ) => ({
+    scene: get(h.app.scene.getElementsIncludingDeleted()),
+    store: get(
+      matrixOrderByFractionalIndex([...h.store.snapshot.elements.values()]),
+    ),
+  });
+  const expectBoth = <T,>(both: { scene: T; store: T }, value: T) =>
+    expect(both).toEqual({ scene: value, store: value });
+  const triggerDuringSubmit = (
+    elements: readonly ExcalidrawElement[],
+    editing: unknown,
+    labelId: string,
+  ) =>
+    labelId &&
+    !editing &&
+    elements.some((el) => el.id === labelId && !el.isDeleted) &&
+    !elements.some((el) => el.type === "ellipse" && !el.isDeleted);
+  const swap = <T extends ExcalidrawElement>(
+    elements: readonly T[],
+    a: string,
+    b: string,
+  ) => {
+    const out = [...elements];
+    const i = out.findIndex(({ id }) => id === a);
+    const j = out.findIndex(({ id }) => id === b);
+    if (i < 0 || j < 0) {
+      throw new Error("Expected reorder pair");
+    }
+    [out[i], out[j]] = [out[j], out[i]];
+    return out;
+  };
+
+  it.each(["independent", "cyclic", "deleted anchor"] as const)(
+    "preserves placement when onDuplicate and the later callback produce %s changes",
+    async (reorder) => {
+      let a = "";
+      let b = "";
+      let c = "";
+      let d = "";
+      let e = "";
+      let labelId = "";
+      let hostApplied = false;
+      const ids = (elements: readonly ExcalidrawElement[]) =>
+        elements.flatMap(({ id, type, isDeleted }) =>
+          isDeleted
+            ? []
+            : type === "ellipse"
+            ? ["insert"]
+            : id === a
+            ? ["A"]
+            : id === b
+            ? ["B"]
+            : id === c
+            ? ["C"]
+            : id === d
+            ? ["D"]
+            : id === e
+            ? ["E"]
+            : [],
+        );
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onDuplicate={(elements) => {
+            const insertion = elements.find(({ type }) => type === "ellipse")!;
+            const existing = elements.filter(({ id }) => id !== insertion.id);
+            if (reorder === "deleted anchor") {
+              existing.splice(
+                existing.findIndex(({ id }) => id === b),
+                0,
+                insertion,
+              );
+              return existing;
+            }
+            const reordered = swap(existing, a, b);
+            return [
+              insertion,
+              ...(reorder === "cyclic" ? swap(reordered, d, e) : reordered),
+            ];
+          }}
+          onChange={(elements, state) => {
+            if (
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, labelId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            if (reorder === "deleted anchor") {
+              h.app.api.updateScene({
+                elements: elements.filter(({ id }) => id !== b),
+                captureUpdate: CaptureUpdateAction.NEVER,
+              });
+              return;
+            }
+            const hostPair = reorder === "cyclic" ? [b, c] : [c, d];
+            const reordered = swap(
+              elements.map((el) => ({ ...el })),
+              hostPair[0],
+              hostPair[1],
+            );
+            const moved = new Map(
+              reordered
+                .filter(({ id }) => hostPair.includes(id))
+                .map((el) => [el.id, el]),
+            );
+            h.app.api.updateScene({
+              elements: matrixSyncMovedIndices(reordered, moved),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+        />,
+      );
+      a = addShape(480).id;
+      b = addShape(530).id;
+      c = addShape(580).id;
+      d = addShape(630).id;
+      e = addShape(680).id;
+      const { editor } = await openEmptyLabel(10);
+      labelId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      const inserted = await dropSceneAndUndoAtFirstUpdate(
+        ellipseSceneFile(),
+        "ellipse",
+        () => observeBoth(ids),
+        true,
+      );
+      const undone = observeBoth(ids);
+      Keyboard.redo();
+      const redone = observeBoth(ids);
+      expect(hostApplied).toBe(true);
+      expectBoth(
+        undone,
+        reorder === "cyclic"
+          ? ["A", "C", "B", "D", "E"]
+          : reorder === "deleted anchor"
+          ? ["A", "C", "D", "E"]
+          : ["A", "B", "D", "C", "E"],
+      );
+      const expected =
+        reorder === "cyclic"
+          ? ["insert", "A", "C", "B", "E", "D"]
+          : reorder === "deleted anchor"
+          ? ["A", "insert", "C", "D", "E"]
+          : ["insert", "B", "A", "D", "C", "E"];
+      expectBoth(inserted, expected);
+      expectBoth(redone, expected);
+    },
+  );
+
+  it.each(["conflict", "separate ends", "other end already bound"] as const)(
+    "keeps reverse references consistent with the final endpoints (%s)",
+    async (bindings) => {
+      let a = "";
+      let b = "";
+      let c = "";
+      let d = "";
+      let arrow = "";
+      let labelId = "";
+      let hostApplied = false;
+      const combined = bindings === "separate ends";
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      const metadata = { ownerId: 15n };
+      const bind = (
+        elements: readonly ExcalidrawElement[],
+        target: string,
+        endpoint: "startBinding" | "endBinding" = "endBinding",
+      ) =>
+        elements.map((el) => {
+          if (el.id === target) {
+            return newElementWith(el, {
+              boundElements: [
+                ...(el.boundElements ?? []),
+                { type: "arrow", id: arrow },
+              ],
+            });
+          }
+          if (el.id === arrow && el.type === "arrow") {
+            return newElementWith(el, {
+              [endpoint]: {
+                elementId: target,
+                mode: "inside",
+                fixedPoint: [0.5, 0.5],
+              },
+            });
+          }
+          return el;
+        });
+      const inspect = (elements: readonly ExcalidrawElement[]) => {
+        const link = elements.find((el) => el.id === arrow);
+        return {
+          ...(combined
+            ? {
+                layers: elements
+                  .filter((el) => !el.isDeleted && [a, b, c, d].includes(el.id))
+                  .map((el) => el.id),
+                metadata: elements.find((el) => el.id === c)?.customData,
+                inserted: elements.some(
+                  (el) => !el.isDeleted && el.type === "ellipse",
+                ),
+              }
+            : {}),
+          start:
+            link?.type === "arrow" ? link.startBinding?.elementId : undefined,
+          end: link?.type === "arrow" ? link.endBinding?.elementId : undefined,
+          a:
+            elements
+              .find((el) => el.id === a)
+              ?.boundElements?.filter(({ id }) => id === arrow).length ?? 0,
+          b:
+            elements
+              .find((el) => el.id === b)
+              ?.boundElements?.filter(({ id }) => id === arrow).length ?? 0,
+        };
+      };
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={combined ? onIncrement : undefined}
+          onDuplicate={(elements) => {
+            const next = bind(
+              elements,
+              a,
+              combined ? "startBinding" : "endBinding",
+            );
+            return combined
+              ? swap(next, a, b).map((el) =>
+                  el.id === c ? { ...el, customData: undefined } : el,
+                )
+              : next;
+          }}
+          onChange={(elements, state) => {
+            if (
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, labelId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            const next = bind(elements, b);
+            const reordered = combined
+              ? swap(
+                  next.map((el) => ({ ...el })),
+                  c,
+                  d,
+                )
+              : next;
+            h.app.api.updateScene({
+              elements: combined
+                ? matrixSyncMovedIndices(
+                    reordered,
+                    new Map(
+                      reordered
+                        .filter((el) => el.id === c || el.id === d)
+                        .map((el) => [el.id, el]),
+                    ),
+                  )
+                : reordered,
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+        />,
+      );
+      a = addShape(480).id;
+      b = addShape(530).id;
+      if (combined) {
+        c = addShape(580).id;
+        d = addShape(630).id;
+      }
+      const unbound = API.createElement({ type: "arrow", x: 480, y: 210 });
+      arrow = unbound.id;
+      act(() =>
+        h.app.api.updateScene({
+          elements:
+            bindings === "other end already bound"
+              ? bind(
+                  [...h.app.scene.getElementsIncludingDeleted(), unbound],
+                  a,
+                  "startBinding",
+                )
+              : [...h.app.scene.getElementsIncludingDeleted(), unbound],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        }),
+      );
+      if (combined) {
+        act(() =>
+          h.app.api.updateScene({
+            elements: h.app.scene
+              .getElementsIncludingDeleted()
+              .map((el) =>
+                el.id === c ? newElementWith(el, { customData: metadata }) : el,
+              ),
+            captureUpdate: CaptureUpdateAction.NEVER,
+          }),
+        );
+      }
+      const { editor } = await openEmptyLabel(10);
+      labelId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      const depth = h.history.undoStack.length;
+      const baseline = h.store.snapshot.elements;
+      onIncrement.mockClear();
+      const observed = await dropSceneAndUndoAtFirstUpdate(
+        ellipseSceneFile(),
+        "ellipse",
+        (element) => ({
+          inserted: observeBoth(inspect),
+          editing: h.state.editingTextElement,
+          selected: h.state.selectedElementIds[element.id],
+          undoDepth: h.history.undoStack.length,
+          increments: onIncrement.mock.calls.map(([increment]) => increment),
+        }),
+        true,
+      );
+      const undone = observeBoth(inspect);
+      Keyboard.redo();
+      const redone = observeBoth(inspect);
+      expect(hostApplied).toBe(true);
+      expect(observed.editing).toBeNull();
+      expect(observed.selected).toBe(true);
+      expect(observed.undoDepth).toBe(depth + 2);
+      const expected = {
+        ...(combined
+          ? { layers: [b, a, d, c], metadata: undefined, inserted: true }
+          : {}),
+        start: bindings === "conflict" ? undefined : a,
+        end: b,
+        a: bindings === "conflict" ? 0 : 1,
+        b: 1,
+      };
+      expectBoth(
+        undone,
+        combined
+          ? {
+              ...expected,
+              start: undefined,
+              a: 0,
+              layers: [a, b, d, c],
+              metadata,
+              inserted: false,
+            }
+          : expected,
+      );
+      expectBoth(observed.inserted, expected);
+      expectBoth(redone, expected);
+      if (combined) {
+        const replay = new Map(baseline);
+        const stages = observed.increments.map(({ change, type }) => {
+          for (const element of Object.values(change.elements)) {
+            replay.set(element.id, element);
+          }
+          const elements = matrixOrderByFractionalIndex([...replay.values()]);
+          for (const el of elements) {
+            if (!el.isDeleted) {
+              for (const ref of el.boundElements ?? []) {
+                const bound = replay.get(ref.id);
+                expect(bound?.isDeleted).toBe(false);
+                if (bound?.type === "arrow") {
+                  expect([
+                    bound.startBinding?.elementId,
+                    bound.endBinding?.elementId,
+                  ]).toContain(el.id);
+                }
+              }
+            }
+          }
+          return { ...inspect(elements), type };
+        });
+        expect(stages).toContainEqual({
+          layers: [a, b, d, c],
+          metadata,
+          inserted: false,
+          start: undefined,
+          end: b,
+          a: 0,
+          b: 1,
+          type: "ephemeral",
+        });
+        expect(stages.at(-1)).toEqual({ ...expected, type: "durable" });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "clears approved metadata unless the host updates it during submission (%s)",
+    async (hostUpdatesMetadata) => {
+      let target = "";
+      let labelId = "";
+      let hostApplied = false;
+      const original = { owner: "original" };
+      const replacement = { owner: "updated during submission" };
+      const read = (elements: readonly ExcalidrawElement[]) =>
+        elements.find(({ id }) => id === target)?.customData;
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onChange={(elements, state) => {
+            if (
+              !hostUpdatesMetadata ||
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, labelId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            h.app.api.updateScene({
+              elements: elements.map((el) =>
+                el.id === target
+                  ? newElementWith(el, { customData: replacement })
+                  : el,
+              ),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+          onDuplicate={(elements) =>
+            elements.map((el) =>
+              el.id === target ? { ...el, customData: undefined } : el,
+            )
+          }
+        />,
+      );
+      target = addShape(500).id;
+      act(() =>
+        h.app.api.updateScene({
+          elements: h.app.scene
+            .getElementsIncludingDeleted()
+            .map((el) =>
+              el.id === target
+                ? newElementWith(el, { customData: original })
+                : el,
+            ),
+          captureUpdate: CaptureUpdateAction.NEVER,
+        }),
+      );
+      const { editor } = await openEmptyLabel(10);
+      labelId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      expectBoth(observeBoth(read), original);
+      const inserted = await dropSceneAndUndoAtFirstUpdate(
+        ellipseSceneFile(),
+        "ellipse",
+        () => observeBoth(read),
+        true,
+      );
+      const undone = observeBoth(read);
+      Keyboard.redo();
+      const redone = observeBoth(read);
+      expect(hostApplied).toBe(hostUpdatesMetadata);
+      expectBoth(undone, hostUpdatesMetadata ? replacement : original);
+      expectBoth(inserted, hostUpdatesMetadata ? replacement : undefined);
+      expectBoth(redone, hostUpdatesMetadata ? replacement : undefined);
+    },
+  );
+});

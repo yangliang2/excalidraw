@@ -552,6 +552,69 @@ const hasElementContentChange = (
     );
   });
 
+// Merge relative order only within ranges whose membership changed in either
+// reorder. Shared boundaries keep independent moves out of the same comparison.
+const mergeInsertionOrder = (
+  before: readonly string[],
+  approved: readonly string[],
+  latest: readonly string[],
+) => {
+  const approvedRank = new Map(approved.map((id, index) => [id, index]));
+  const latestRank = new Map(latest.map((id, index) => [id, index]));
+  const result: string[] = [];
+  let start = 0;
+  let end = 0;
+  for (const [index, id] of before.entries()) {
+    end = Math.max(end, approvedRank.get(id)!, latestRank.get(id)!);
+    if (index < end) {
+      continue;
+    }
+    const hostRange = latest.slice(start, end + 1);
+    const approvedRange = approved.slice(start, end + 1);
+    const baseRange = before.slice(start, end + 1);
+    if (baseRange.every((id, i) => id === hostRange[i])) {
+      result.push(...approvedRange);
+    } else if (baseRange.every((id, i) => id === approvedRange[i])) {
+      result.push(...hostRange);
+    } else {
+      // Each pair has one precedence constraint. A change on either side
+      // takes precedence over the unchanged baseline relation.
+      const incoming = new Map(baseRange.map((id) => [id, 0]));
+      for (const [i, left] of baseRange.entries()) {
+        for (let j = i + 1; j < baseRange.length; j++) {
+          const right = baseRange[j];
+          const follows =
+            approvedRank.get(left)! > approvedRank.get(right)! ||
+            latestRank.get(left)! > latestRank.get(right)!;
+          const later = follows ? left : right;
+          incoming.set(later, incoming.get(later)! + 1);
+        }
+      }
+
+      // In a complete precedence graph, an indegree-sorted prefix with
+      // exactly n*(n-1)/2 incoming edges has no incoming edges from outside.
+      // The smallest such prefixes isolate cycles for host-order fallback.
+      const byIncoming = [...baseRange].sort(
+        (a, b) => incoming.get(a)! - incoming.get(b)!,
+      );
+      let edges = 0;
+      let componentStart = 0;
+      for (const [i, id] of byIncoming.entries()) {
+        edges += incoming.get(id)!;
+        if (edges === (i * (i + 1)) / 2) {
+          const component = byIncoming
+            .slice(componentStart, i + 1)
+            .sort((a, b) => latestRank.get(a)! - latestRank.get(b)!);
+          result.push(...component);
+          componentStart = i + 1;
+        }
+      }
+    }
+    start = end + 1;
+  }
+  return result;
+};
+
 const isUIConfig = (ui: AppProps["ui"]): ui is UIConfig =>
   typeof ui === "object" && ui !== null;
 
@@ -5411,7 +5474,8 @@ class App extends React.Component<AppProps, AppState> {
     const beforeById = arrayToMap(beforeInsertion);
     const approvedById = arrayToMap(approved);
     const latest = this.scene.getElementsIncludingDeleted();
-    const next = latest.flatMap((live) => {
+    const latestById = this.scene.getElementsMapIncludingDeleted();
+    const next = latest.flatMap<ExcalidrawElement>((live) => {
       const before = beforeById.get(live.id);
       const planned = approvedById.get(live.id);
       if (!before || live.isDeleted) {
@@ -5441,33 +5505,28 @@ class App extends React.Component<AppProps, AppState> {
           Object.assign(updates, { [field]: planned[field] });
         }
       }
-      return [newElementWith<ExcalidrawElement>(live, updates)];
+      return [Object.assign({}, live, updates)];
     });
 
-    // Reorder the slots occupied by existing elements only if their relative
-    // order has not changed since approval. Host additions keep their slots.
+    // Host additions and tombstones keep their slots.
     const nextById = arrayToMap(next);
-    const shared = ({ id, isDeleted }: ExcalidrawElement) =>
-      !isDeleted &&
-      beforeById.has(id) &&
-      approvedById.has(id) &&
+    const shared = ({ id }: ExcalidrawElement) =>
+      beforeById.get(id)?.isDeleted === false &&
+      approvedById.get(id)?.isDeleted === false &&
       nextById.get(id)?.isDeleted === false;
-    const sharedBefore = beforeInsertion.filter(shared).map(({ id }) => id);
-    const sharedLatest = next.filter(shared).map(({ id }) => id);
-    const approvedOrder = approved.filter(shared);
+    const mergedOrder = mergeInsertionOrder(
+      beforeInsertion.filter(shared).map(({ id }) => id),
+      approved.filter(shared).map(({ id }) => id),
+      next.filter(shared).map(({ id }) => id),
+    );
     const movedIds = new Set<string>();
-    if (
-      sharedLatest.length === sharedBefore.length &&
-      sharedLatest.every((id, index) => id === sharedBefore[index])
-    ) {
-      let slot = 0;
-      for (const [index, element] of next.entries()) {
-        if (shared(element)) {
-          const approvedId = approvedOrder[slot++].id;
-          if (approvedId !== element.id) {
-            next[index] = { ...nextById.get(approvedId)! };
-            movedIds.add(approvedId);
-          }
+    let slot = 0;
+    for (const [index, element] of next.entries()) {
+      if (shared(element)) {
+        const id = mergedOrder[slot++];
+        if (id !== element.id) {
+          next[index] = nextById.get(id)!;
+          movedIds.add(id);
         }
       }
     }
@@ -5510,7 +5569,8 @@ class App extends React.Component<AppProps, AppState> {
     const isMissing = (id: string) =>
       (beforeById.has(id) || approvedById.has(id)) &&
       finalById.get(id)?.isDeleted !== false;
-    const valid = next.map((element) => {
+    const affectedArrows = new Set<string>();
+    const valid = next.map((element): ExcalidrawElement => {
       if (element.isDeleted) {
         return element;
       }
@@ -5537,19 +5597,113 @@ class App extends React.Component<AppProps, AppState> {
         Object.assign(updates, { containerId: null });
       }
       if (isArrowElement(element)) {
-        Object.assign(updates, {
-          ...(element.startBinding && isMissing(element.startBinding.elementId)
-            ? { startBinding: null }
-            : {}),
-          ...(element.endBinding && isMissing(element.endBinding.elementId)
-            ? { endBinding: null }
-            : {}),
+        const before = beforeById.get(element.id);
+        if (
+          !before ||
+          !isArrowElement(before) ||
+          hasElementFieldChange(before.startBinding, element.startBinding) ||
+          hasElementFieldChange(before.endBinding, element.endBinding) ||
+          [element.startBinding, element.endBinding].some(
+            (binding) => binding && isMissing(binding.elementId),
+          )
+        ) {
+          affectedArrows.add(element.id);
+        }
+      }
+      const before = beforeById.get(element.id)?.boundElements;
+      const after = element.boundElements;
+      if (hasElementFieldChange(before, after)) {
+        const arrowIds = (
+          bindings: ExcalidrawElement["boundElements"] | undefined,
+        ) =>
+          new Set(
+            bindings
+              ?.filter(({ type }) => type === "arrow")
+              .map(({ id }) => id),
+          );
+        const previousIds = arrowIds(before);
+        const currentIds = arrowIds(after);
+        for (const id of previousIds) {
+          if (!currentIds.has(id)) {
+            affectedArrows.add(id);
+          }
+        }
+        for (const id of currentIds) {
+          if (!previousIds.has(id)) {
+            affectedArrows.add(id);
+          }
+        }
+      }
+      return Object.assign({}, element, updates);
+    });
+
+    const validById = arrayToMap(valid);
+    const arrowsByTarget = new Map<string, Set<string>>();
+    for (const arrow of valid) {
+      if (
+        !arrow.isDeleted &&
+        isArrowElement(arrow) &&
+        affectedArrows.has(arrow.id)
+      ) {
+        const validateBinding = (binding: typeof arrow.startBinding) => {
+          const target = binding && validById.get(binding.elementId);
+          if (!target || target.isDeleted || !isBindableElement(target)) {
+            return null;
+          }
+          const arrows = arrowsByTarget.get(target.id) ?? new Set<string>();
+          arrows.add(arrow.id);
+          arrowsByTarget.set(target.id, arrows);
+          return binding;
+        };
+        Object.assign(arrow, {
+          startBinding: validateBinding(arrow.startBinding),
+          endBinding: validateBinding(arrow.endBinding),
         });
       }
-      return newElementWith(element, updates);
+    }
+    const consistent = valid.map((element) => {
+      const expected = arrowsByTarget.get(element.id);
+      if (
+        element.isDeleted ||
+        (!expected &&
+          !element.boundElements?.some(
+            ({ type, id }) => type === "arrow" && affectedArrows.has(id),
+          ))
+      ) {
+        return { ...element };
+      }
+      const missing = new Set(expected);
+      const bindings =
+        element.boundElements?.filter(
+          ({ type, id }) =>
+            type !== "arrow" || !affectedArrows.has(id) || missing.delete(id),
+        ) ?? [];
+      for (const id of missing) {
+        bindings.push({ type: "arrow", id });
+      }
+      return { ...element, boundElements: bindings };
     });
-    const moved = arrayToMap(valid.filter(({ id }) => movedIds.has(id)));
-    return syncMovedIndices(valid, moved);
+
+    const moved = arrayToMap(consistent.filter(({ id }) => movedIds.has(id)));
+    return syncMovedIndices(consistent, moved).map((element) => {
+      const live = latestById.get(element.id);
+      if (live && !hasElementContentChange(live, element)) {
+        return live;
+      }
+      const committed = this.store.snapshot.elements.get(element.id);
+      return newElementWith(
+        element,
+        {
+          version:
+            Math.max(
+              live?.version ?? 0,
+              committed?.version ?? 0,
+              element.version,
+            ) + 1,
+        },
+        true,
+      );
+    });
   }
 
   private applyPastedOrLibraryElements(

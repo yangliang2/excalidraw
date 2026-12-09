@@ -12,6 +12,12 @@ import sys
 import time
 import uuid
 
+from workflow_controls import (
+    dependency_problem, import_review, receipt_valid, review_blockers, scoped_paths,
+    validate_review_closure, verify_record,
+)
+from task_budget import Budget, validate as validate_budget_report
+
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -67,6 +73,8 @@ def load_plan(path):
             raise ValueError('every step must reference known acceptance IDs')
         if not set(s.get('deps', [])) <= set(ids):
             raise ValueError('unknown dependency')
+        if not isinstance(s.get('invalidate_on_change', False), bool):
+            raise ValueError('invalidate_on_change must be boolean')
         if s['kind'] != 'human':
             validate_command(s)
     byid = {s['id']: s for s in steps}
@@ -93,12 +101,37 @@ def load_plan(path):
         raise ValueError('max_repairs must be 0..10')
     if p.get('repair'):
         validate_command(p['repair'])
+    if p.get('task_id'):
+        if not isinstance(p['task_id'], str) or not p['task_id'].strip() or len(p['task_id']) > 200:
+            raise ValueError('task_id must be a stable nonempty requirement identifier')
+        policy = p.setdefault('budget', {})
+        for mode in ('assess', 'design'):
+            validate_command(policy[mode])
+        delay = policy.get('backoff_seconds', 2)
+        if type(delay) is not int or not 0 <= delay <= 30:
+            raise ValueError('budget backoff_seconds must be 0..30')
+        if not p.get('repair'):
+            raise ValueError('task budgets require a repair command')
+        for step in steps:
+            if not isinstance(step.get('retry_safe', False), bool):
+                raise ValueError('retry_safe must be boolean')
+    elif 'task_id' in p or 'budget' in p:
+        raise ValueError('budget requires stable task_id')
     adapters = {}
-    for command in [s for s in steps if s['kind'] != 'human'] + ([p['repair']] if p.get('repair') else []):
+    if p.get('scope_policy'):
+        scope = Path(p['scope_policy']).resolve()
+        if scope.is_relative_to(repo) or not scope.is_file():
+            raise ValueError('scope policy must be an external existing file')
+        adapters[str(scope)] = sha(scope.read_bytes())
+    for command in ([s for s in steps if s['kind'] != 'human'] + ([p['repair']] if p.get('repair') else [])
+                    + ([p['budget'][m] for m in ('assess', 'design')] if p.get('task_id') else [])):
         for arg in command['argv']:
             f = Path(arg)
             if f.is_absolute() and f.is_file() and not f.resolve().is_relative_to(repo):
                 adapters[str(f.resolve())] = sha(f.read_bytes())
+    for runtime in (Path(__file__).resolve(), Path(__file__).with_name('task_budget.py').resolve(), Path(__file__).with_name('workflow_controls.py').resolve()):
+        if not runtime.is_relative_to(repo):
+            adapters[str(runtime)] = sha(runtime.read_bytes())
     p['_adapter_hashes'] = adapters
     return p, sha(raw + json.dumps(adapters, sort_keys=True).encode())
 
@@ -121,17 +154,10 @@ def snapshot(p):
     return value
 
 
-def invalidate(p, state):
+def invalidate(p, state, replay_work=True):
     for s in p['steps']:
-        if s['kind'] != 'work':
+        if s['kind'] != 'work' or (replay_work and s.get('invalidate_on_change', False)):
             state['steps'][s['id']] = {'status': 'pending'}
-
-
-def receipt_valid(r, folder):
-    return (all((folder / name).is_file() and sha((folder / name).read_bytes()) == expected
-                for name, expected in r.get('attachments', {}).items())
-            and all((folder / r[k]).is_file() and sha((folder / r[k]).read_bytes()) == r[k + '_sha256']
-               for k in ('stdout', 'stderr')))
 
 
 def finish(p, state, folder):
@@ -153,9 +179,10 @@ def finish(p, state, folder):
         outcome = 'waiting'
     if r.get('returncode') == 2 or r.get('returncode', 0) < 0 or r.get('timeout') or r.get('launch_error'):
         outcome = 'environment-error'
-    if kind in ('check', 'review') and current != running['candidate']:
+    if kind in ('check', 'review', 'assess', 'design') and current != running['candidate']:
         outcome = 'environment-error'
     report = None
+    closure = {}
     if kind == 'review' and outcome == 'passed':
         try:
             report = json.loads((folder/r['stdout']).read_text())
@@ -166,6 +193,31 @@ def finish(p, state, folder):
             if report['decision'] == 'pass' and report['findings']:
                 raise ValueError('pass requires resolved findings')
             outcome = {'pass': 'passed', 'rework': 'failed', 'human': 'awaiting-human'}[report['decision']]
+            if outcome == 'passed':
+                problem = dependency_problem(p, state, folder, step['id'])
+                if problem:
+                    raise ValueError(problem)
+                blockers = review_blockers(state, folder, step['id'])
+                if blockers and not p.get('task_id') and 'supersedes' not in report and all(
+                        not item.get('external_review_sha256') for item in blockers.values()):
+                    # Legacy, unbudgeted tasks can rerun their configured local
+                    # reviewer. Bind the new pass to what that run was asked to review.
+                    request = read(result_path.with_name('request.json'))
+                    closure = validate_review_closure(state, folder, step['id'], {
+                        'supersedes': request.get('unresolved_review_runs'),
+                        'resolution': 'The configured reviewer rechecked the same candidate.',
+                    })
+                    closure['rerun_resolution'] = True
+                else:
+                    closure = validate_review_closure(state, folder, step['id'], report)
+        except (ValueError, KeyError, OSError, TypeError) as exc:
+            outcome = 'environment-error'
+            closure = {'review_validation_error': str(exc)}
+    if kind in ('assess', 'design') and outcome == 'passed':
+        try:
+            report = json.loads((folder / r['stdout']).read_text())
+            request = read(result_path.with_name('request.json'))
+            validate_budget_report(report, kind, current, request['failure_runs'])
         except (ValueError, KeyError, TypeError):
             outcome = 'environment-error'
     if kind in ('work', 'repair') and (current['spec'] != running['candidate']['spec'] or current['base'] != running['candidate']['base']):
@@ -175,18 +227,35 @@ def finish(p, state, folder):
         invalidate(p, state)
         state['candidate'] = current
     result = {'status': outcome, 'run_id': r['run_id'], 'candidate': current,
-              'receipt': str(result_path.relative_to(folder)), 'receipt_sha256': sha(result_path.read_bytes())}
+              'receipt': str(result_path.relative_to(folder)), 'receipt_sha256': sha(result_path.read_bytes()),
+              **closure}
     if report is not None:
-        result['review'] = report
+        result['report' if kind in ('assess', 'design') else 'review'] = report
     state['history'].append({'step': step['id'], **result})
     state['running'] = None
-    if kind == 'repair':
+    if kind in ('assess', 'design'):
         if outcome == 'passed':
-            invalidate(p, state)  # same-SHA repairs also require a fresh verification attempt
+            Budget(p).record_control(kind, state, folder, result, step)
+        else:
+            state['halt'] = {'status': 'environment-error',
+                             'reason': 'budget control failed; inspect receipt before retry', 'run_id': r['run_id']}
+    elif kind == 'repair':
+        if outcome == 'passed':
+            invalidate(p, state, replay_work=False)
             for value in state['steps'].values():
                 if value['status'] == 'failed':
                     value.clear()
                     value['status'] = 'pending'
+            for work in p['steps']:
+                key = work['id']
+                prior = state['steps'][key]
+                # A new candidate already invalidated replayable work above.
+                # For the same candidate, wait for its checks without losing
+                # the receipt for the completed external action.
+                if (work['kind'] == 'work' and work.get('invalidate_on_change')
+                        and prior['status'] == 'passed'
+                        and dependency_problem(p, state, folder, key)):
+                    state['steps'][key] = {'status': 'pending', 'retained_work': prior}
         else:
             state['halt'] = {'status': 'environment-error' if outcome == 'environment-error' else 'awaiting-human',
                              'reason': 'repair failed; diagnose before another attempt', 'run_id': r['run_id']}
@@ -224,9 +293,22 @@ def inspect(p, state, folder):
     problem = verify_evidence(state, folder)
     if problem:
         return {'status': 'rework', 'reason': problem}
+    if p.get('task_id'):
+        hold = Budget(p).pending_hold()
+        if hold:
+            return hold
     if state.get('halt'):
         return state['halt']
     values = state['steps']
+    for step in p['steps']:
+        key = step['id']
+        if values[key]['status'] != 'passed':
+            continue
+        problem = dependency_problem(p, state, folder, key)
+        if problem:
+            return {'status': 'environment-error', 'reason': problem}
+        if step['kind'] == 'review' and review_blockers(state, folder, key):
+            return {'status': 'environment-error', 'reason': 'review has unresolved blockers: ' + key}
     for key, s in values.items():
         if s['status'] == 'environment-error':
             return {'status': 'environment-error', 'step': key}
@@ -235,11 +317,12 @@ def inspect(p, state, folder):
     if failed:
         return {'status': 'rework', 'failed': failed}
     ready = [s['id'] for s in p['steps'] if values[s['id']]['status'] == 'pending'
-             and all(values[d]['status'] == 'passed' for d in s.get('deps', []))]
+             and not dependency_problem(p, state, folder, s['id'])]
     automatic = [k for k in ready if next(s for s in p['steps'] if s['id'] == k)['kind'] != 'human']
     if automatic:
         return {'status': 'rework', 'ready': automatic, 'reason': 'automatic steps remain'}
-    blocked = [k for k, v in values.items() if v['status'] in ('awaiting-human', 'rejected')]
+    blocked = [k for k, v in values.items() if v['status'] in ('awaiting-human', 'rejected')
+               and not dependency_problem(p, state, folder, k)]
     if waiting:
         return {'status': 'environment-error', 'waiting': waiting, 'ready': blocked + ready,
                 'candidate': state['candidate'], 'reason': 'external checks pending; resume polls without repair; ready lists available human decisions'}
@@ -256,10 +339,13 @@ def worker(request_path, lock_fd):
     # Inherited flock stays held even if the coordinating process is terminated.
     req = read(request_path)
     folder = Path(request_path).parent
-    result = {'run_id': req['run_id'], 'started_at': time.time(), 'returncode': None}
+    result = {'run_id': req['run_id'], 'started_at': time.time(), 'returncode': None,
+              'request_sha256': sha(Path(request_path).read_bytes())}
     env = os.environ.copy()
     env.update({'WORKFLOW_RUN_ID': req['run_id'], 'WORKFLOW_CANDIDATE_ID': req['candidate']['id'],
-                'WORKFLOW_REQUEST': str(request_path)})
+                'WORKFLOW_REQUEST': str(request_path),
+                'ARTIFACT_DIR': str(folder/'artifacts'), 'WORKFLOW_ARTIFACT_DIR': str(folder/'artifacts')})
+    (folder/'artifacts').mkdir(exist_ok=True)
     try:
         with (folder/'stdout.log').open('wb') as out, (folder/'stderr.log').open('wb') as err:
             child = subprocess.Popen(req['step']['argv'], cwd=req['repo'], stdout=out, stderr=err,
@@ -287,7 +373,7 @@ def worker(request_path, lock_fd):
         result[name] = str(path.relative_to(folder.parent.parent))
         result[name + '_sha256'] = sha(path.read_bytes())
     result['attachments'] = {str(p.relative_to(folder.parent.parent)): sha(p.read_bytes())
-                             for p in (folder/'agents').rglob('*') if p.is_file()
+                             for root in (folder/'agents', folder/'artifacts') for p in root.rglob('*') if p.is_file()
                              and p.resolve().is_relative_to(folder.resolve())}
     result['finished_at'] = time.time()
     save(folder/'result.json', result)
@@ -297,9 +383,26 @@ def worker(request_path, lock_fd):
 def execute(p, state, folder, step, lock_fd):
     run_id = uuid.uuid4().hex
     target = folder/'runs'/run_id
-    target.mkdir(parents=True)
     request = {'run_id': run_id, 'repo': p['repo'], 'candidate': state['candidate'], 'step': step,
                'prior_failures': [h for h in state['history'] if h.get('status') not in (None, 'passed')]}
+    if step['kind'] == 'review':
+        request['unresolved_review_runs'] = sorted(review_blockers(state, folder, step['id']))
+    if p.get('task_id'):
+        budget = Budget(p)
+        request['budget'] = budget.context()
+        request['failure_runs'] = sorted(v['run_id'] for v in state['steps'].values() if v['status'] == 'failed')
+        if step['kind'] == 'repair':
+            if p.get('scope_policy'):
+                try:
+                    scoped_paths(read(p['scope_policy']), request, 'repair')
+                except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                    return {'status': 'awaiting-human', 'reason': 'technical scope preflight failed before repair reservation', 'detail': str(exc)}
+            budget.reserve_repair(run_id, state['candidate'], request['failure_runs'])
+        elif step['kind'] == 'work' and not step.get('invalidate_on_change', False):
+            budget.reserve_initial_work(run_id)
+    if step['kind'] == 'repair':
+        state['repairs'] += 1
+    target.mkdir(parents=True)
     save(target/'request.json', request)
     state['running'] = {'run_id': run_id, 'candidate': state['candidate'], 'step': step}
     save(folder/'state.json', state)
@@ -326,13 +429,47 @@ def run(p, state, folder, lock_fd):
             state['steps'][key] = {'status': 'pending'}
             save(folder/'state.json', state)
             step = next(s for s in p['steps'] if s['id'] == key)
+        elif result.get('step') and result['status'] == 'environment-error' and p.get('task_id'):
+            key = result['step']
+            retry = Budget(p).retry(state, folder, key, verify_record, automatic=True)
+            if retry is None:
+                return result
+            state['history'].append({'event': 'automatic-environment-retry', 'step': key,
+                                     'retry': retry, 'prior': state['steps'][key]})
+            state['steps'][key] = {'status': 'pending'}
+            save(folder/'state.json', state)
+            step = next(s for s in p['steps'] if s['id'] == key)
         elif result.get('failed') and p.get('repair'):
-            if state['repairs'] >= p.get('max_repairs', 0):
+            if p.get('task_id'):
+                choice = Budget(p).choose(state, folder, result['failed'], verify_record)
+                if 'status' in choice:
+                    return choice
+                if choice['kind'] in ('assess', 'design'):
+                    unresolved = execute(p, state, folder, choice, lock_fd)
+                    if unresolved:
+                        return unresolved
+                    continue
+            elif state['repairs'] >= p.get('max_repairs', 0):
                 return {'status': 'awaiting-human', 'reason': 'repair budget exhausted', 'failed': result['failed']}
-            state['repairs'] += 1
             step = {'argv': p['repair']['argv'], 'timeout': p['repair'].get('timeout', 300), 'id': '__repair__', 'kind': 'repair'}
         elif result.get('ready') and result['status'] == 'rework':
-            step = next(s for s in p['steps'] if s['id'] == result['ready'][0])
+            key = result['ready'][0]
+            step = next(s for s in p['steps'] if s['id'] == key)
+            pending = state['steps'][key]
+            if 'retained_work' in pending:
+                prior = pending['retained_work']
+                try:
+                    if (step['kind'] != 'work' or not step.get('invalidate_on_change')
+                            or prior.get('status') != 'passed'
+                            or prior.get('candidate') != state['candidate']):
+                        raise ValueError('receipt is not for completed work on this candidate')
+                    verify_record(prior, folder, key)
+                except (ValueError, KeyError, OSError, TypeError) as exc:
+                    return {'status': 'environment-error',
+                            'reason': f'invalid retained work evidence for {key}: {exc}'}
+                state['steps'][key] = prior
+                save(folder/'state.json', state)
+                continue
         else:
             return result
         unresolved = execute(p, state, folder, step, lock_fd)
@@ -344,7 +481,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == '_worker':
         worker(Path(sys.argv[2]), int(sys.argv[3])); return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['init', 'gate', 'run', 'refresh', 'decide', 'reconcile'])
+    parser.add_argument('command', choices=['init', 'gate', 'run', 'refresh', 'retry', 'decide', 'reconcile', 'budget-import', 'budget-decide', 'budget-grant', 'review-import'])
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--step')
@@ -372,22 +509,74 @@ def main():
                 state = {'schema': 1, 'plan_sha256': plan_sha, 'candidate': snapshot(p), 'repairs': 0,
                          'steps': {s['id']: {'status': 'pending'} for s in p['steps']},
                          'history': [], 'running': None}
+                Budget(p).attach(state['candidate'])
                 save(path, state)
                 result = inspect(p, state, folder)
             else:
+                Budget(p)  # Existing branch registrations cannot be disabled by a new plan.
                 state = read(path)
                 if state['plan_sha256'] != plan_sha:
                     raise ValueError('plan changed; review separately and initialize a new state directory')
                 if args.command == 'run':
                     result = run(p, state, folder, lock.fileno())
+                elif args.command == 'review-import':
+                    if state.get('running') or state.get('halt') or snapshot(p) != state['candidate']:
+                        raise ValueError('review import requires idle matching candidate without unresolved execution')
+                    result = import_review(p, state, folder, args.step, args.source)
+                    save(path, state)
+                elif args.command == 'budget-grant':
+                    if (not p.get('task_id') or not args.source or not args.actor
+                            or state.get('running') or state.get('halt')
+                            or snapshot(p) != state['candidate']):
+                        raise ValueError('budget grant requires idle matching candidate and actual source')
+                    result = Budget(p).grant(args.source, args.actor, state['candidate'])
+                elif args.command == 'budget-decide':
+                    if (not p.get('task_id') or not args.source or not args.actor
+                            or state.get('running') or state.get('halt')
+                            or snapshot(p) != state['candidate']):
+                        raise ValueError('budget decision requires idle matching candidate and actual source')
+                    result = Budget(p).decide(args.source, args.actor, args.decision, state['candidate'])
+                elif args.command == 'budget-import':
+                    if (not p.get('task_id') or not args.source or state['history'] or state.get('running')):
+                        raise ValueError('budget-import needs unused state, task_id and source manifest')
+                    imported = Budget(p).import_history(read(args.source))
+                    result = {'status': 'rework', **imported}
                 elif args.command == 'gate':
+                    result = inspect(p, state, folder)
+                elif args.command == 'retry':
+                    if state.get('running') or state.get('halt'):
+                        raise ValueError('unresolved execution or halt; reconcile before check retry')
+                    if snapshot(p) != state['candidate']:
+                        raise ValueError('candidate/base/spec changed; refresh required')
+                    problem = verify_evidence(state, folder)
+                    if problem:
+                        raise ValueError(problem)
+                    step = next((s for s in p['steps'] if s['id'] == args.step), None)
+                    if (not step or step['kind'] not in ('check', 'review')
+                            or state['steps'][args.step]['status'] != 'environment-error'):
+                        raise ValueError('retry requires an environment-error check or review')
+                    prior = state['steps'][args.step]
+                    receipt_path = folder / prior['receipt']
+                    if (not receipt_path.is_file() or sha(receipt_path.read_bytes()) != prior['receipt_sha256']
+                            or not receipt_valid(read(receipt_path), folder)):
+                        raise ValueError('environment-error evidence changed; reconcile before retry')
+                    if p.get('task_id') and Budget(p).retry(state, folder, args.step, verify_record, automatic=False,
+                                                       source_path=args.source, actor=args.actor) is None:
+                        raise ValueError('environment retry budget exhausted for this candidate/check')
+                    state['history'].append({'event': 'retry-check', 'step': args.step,
+                                             'prior': state['steps'][args.step]})
+                    state['steps'][args.step] = {'status': 'pending'}
+                    save(path, state)
                     result = inspect(p, state, folder)
                 elif args.command == 'refresh':
                     if state['running']:
                         raise ValueError('unresolved execution; reconcile first')
                     state['history'].append({'event': 'refresh', 'prior': state['candidate'], 'steps': state['steps']})
                     state['candidate'] = snapshot(p)
-                    state['steps'] = {s['id']: {'status': 'pending'} for s in p['steps']}
+                    state['steps'] = {
+                        s['id']: state['steps'][s['id']]
+                        if p.get('task_id') and s['kind'] == 'work' and not s.get('invalidate_on_change', False)
+                        else {'status': 'pending'} for s in p['steps']}
                     state['halt'] = None
                     # Repair budget is lifetime per plan/state; refresh cannot reset it.
                     save(path, state)
@@ -414,6 +603,17 @@ def main():
                                 or args.decision not in ('accept', 'reject') or source.get('candidate_id') != state['candidate']['id']
                                 or source.get('step') != args.step):
                             raise ValueError('human step is not ready for this candidate')
+                        step = next(s for s in p['steps'] if s['id'] == args.step)
+                        prior = state['steps'][args.step]
+                        if step['kind'] == 'review':
+                            review_run = prior.get('review_run', prior.get('run_id'))
+                            original = review_blockers(state, folder, args.step).get(review_run)
+                            if not original:
+                                raise ValueError('human review decision needs the original review evidence')
+                            verify_record(original, folder)
+                            decision['review_run'] = review_run
+                            if args.decision == 'accept':
+                                decision['supersedes'] = [review_run]
                         state['steps'][args.step] = {'status': 'passed' if args.decision == 'accept' else 'rejected',
                                                     'candidate': state['candidate'], **decision}
                         state['history'].append({'event': 'human-decision', 'step': args.step, **state['steps'][args.step]})

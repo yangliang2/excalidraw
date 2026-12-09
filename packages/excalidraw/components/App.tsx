@@ -117,6 +117,7 @@ import {
   newImageElement,
   newLinearElement,
   deepCopyElement,
+  Delta,
   duplicateElements,
   hasBoundTextElement,
   isArrowElement,
@@ -183,6 +184,8 @@ import {
   getSelectedGroupIdForElement,
   getSelectedGroupIds,
   syncInvalidIndices,
+  syncInvalidIndicesImmutable,
+  syncMovedIndices,
   excludeElementsInFramesFromSelection,
   makeNextSelectedElementIds,
   getCursorForResizingElement,
@@ -190,7 +193,10 @@ import {
   getDragOffsetXY,
   Scene,
   Store,
+  StoreChange,
+  StoreSnapshot,
   CaptureUpdateAction,
+  type CaptureUpdateActionType,
   type ElementUpdate,
   hitElementBoundingBox,
   isLineElement,
@@ -217,6 +223,7 @@ import {
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
 import type {
+  BoundElement,
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawGenericElement,
@@ -227,6 +234,7 @@ import type {
   FileId,
   NonDeletedExcalidrawElement,
   ExcalidrawTextContainer,
+  ExcalidrawTextElement,
   ExcalidrawFrameLikeElement,
   ExcalidrawMagicFrameElement,
   ExcalidrawIframeLikeElement,
@@ -234,6 +242,7 @@ import type {
   ExcalidrawIframeElement,
   ExcalidrawEmbeddableElement,
   Ordered,
+  OrderedExcalidrawElement,
   MagicGenerationData,
   ExcalidrawArrowElement,
   ExcalidrawElbowArrowElement,
@@ -385,7 +394,11 @@ import ConvertElementTypePopup, {
 import { activeConfirmDialogAtom } from "./ActiveConfirmDialog";
 import { AppArrowText } from "./App.arrowText";
 import { AppClipboard } from "./App.clipboard";
-import { AppText } from "./App.text";
+import {
+  AppText,
+  copyShapeLabelDraftElement,
+  getShapeLabelLayout,
+} from "./App.text";
 import { AppTextTool } from "./App.textTool";
 import { AppBucketFill } from "./App.bucketFill";
 import { AppToolDrag, TOOL_DRAG_PREVIEW_OPACITY } from "./App.toolDrag";
@@ -428,6 +441,7 @@ import { findShapeByKey, TOGGLE_TOOLS } from "./Tools";
 
 import UnlockPopup from "./UnlockPopup";
 
+import type { RestoredDataState } from "../data/restore";
 import type { ExcalidrawLibraryIds } from "../data/types";
 
 import type {
@@ -447,6 +461,7 @@ import type {
   BinaryFileData,
   ExcalidrawImperativeAPI,
   BinaryFiles,
+  ObservedAppState,
   Gesture,
   GestureEvent,
   LibraryItems,
@@ -470,6 +485,183 @@ import type {
 } from "../types";
 import type { RoughCanvas } from "roughjs/bin/canvas";
 import type { Action, ActionResult } from "../actions/types";
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === "object" &&
+  (Object.getPrototypeOf(value) === Object.prototype ||
+    Object.getPrototypeOf(value) === null);
+
+// Match the Store's copy semantics for plain objects and arrays, and keep
+// identity comparison for other in-memory metadata values.
+const hasElementFieldChange = (previous: unknown, next: unknown): boolean => {
+  if (Object.is(previous, next)) {
+    return false;
+  }
+  if (Array.isArray(previous) && Array.isArray(next)) {
+    return (
+      previous.length !== next.length ||
+      Object.keys(previous).length !== Object.keys(next).length ||
+      previous.some((value, index) => hasElementFieldChange(value, next[index]))
+    );
+  }
+  if (isPlainRecord(previous) && isPlainRecord(next)) {
+    const keys = Object.keys(previous);
+    return (
+      keys.length !== Object.keys(next).length ||
+      keys.some(
+        (key) =>
+          !Object.prototype.hasOwnProperty.call(next, key) ||
+          hasElementFieldChange(previous[key], next[key]),
+      )
+    );
+  }
+  return true;
+};
+
+const isElementVersionField = (key: string) =>
+  key === "version" || key === "versionNonce" || key === "updated";
+
+const mergeDraftBindings = (
+  host: ExcalidrawElement["boundElements"],
+  before: ExcalidrawElement["boundElements"],
+  after: ExcalidrawElement["boundElements"],
+  draftLabelId?: string,
+) => {
+  const keepBinding = ({ id }: { id: string }) => id !== draftLabelId;
+  const removed = { boundElements: before?.filter(keepBinding) };
+  const added = { boundElements: after?.filter(keepBinding) };
+  Delta.diffArrays(removed, added, "boundElements", ({ id }) => id);
+  const bindings = Delta.mergeArrays(
+    host,
+    added.boundElements,
+    removed.boundElements,
+    ({ id }) => id,
+  );
+  return bindings.length ? bindings : host && [];
+};
+
+const hasElementContentChange = (
+  previous: ExcalidrawElement,
+  next: ExcalidrawElement,
+) =>
+  Delta.getDifferences(previous, next, true).some((key) => {
+    const prop = key as keyof ExcalidrawElement;
+    return (
+      !isElementVersionField(key) &&
+      hasElementFieldChange(previous[prop], next[prop])
+    );
+  });
+
+const getInsertionTextContainer = (
+  label: ExcalidrawElement | undefined,
+  scene: ReadonlyMap<string, ExcalidrawElement>,
+) => {
+  if (
+    !label ||
+    label.isDeleted ||
+    !isTextElement(label) ||
+    !label.containerId
+  ) {
+    return null;
+  }
+  const container = scene.get(label.containerId);
+  return container && !container.isDeleted && isTextBindableContainer(container)
+    ? container
+    : null;
+};
+
+const getInsertionTextOwners = (
+  scene: ReadonlyMap<string, ExcalidrawElement>,
+) => {
+  const owners = new Map<string, string>();
+  for (const label of scene.values()) {
+    const container = getInsertionTextContainer(label, scene);
+    if (!container) {
+      continue;
+    }
+    const owner = owners.get(container.id);
+    if (owner === undefined || label.id < owner) {
+      owners.set(container.id, label.id);
+    }
+  }
+  for (const containerId of owners.keys()) {
+    const owner = scene
+      .get(containerId)
+      ?.boundElements?.find(
+        ({ type, id }) =>
+          type === "text" &&
+          getInsertionTextContainer(scene.get(id), scene)?.id === containerId,
+      );
+    if (owner) {
+      owners.set(containerId, owner.id);
+    }
+  }
+  return owners;
+};
+
+// Merge relative order only within ranges whose membership changed in either
+// reorder. Shared boundaries keep independent moves out of the same comparison.
+const mergeInsertionOrder = (
+  before: readonly string[],
+  approved: readonly string[],
+  latest: readonly string[],
+) => {
+  const approvedRank = new Map(approved.map((id, index) => [id, index]));
+  const latestRank = new Map(latest.map((id, index) => [id, index]));
+  const result: string[] = [];
+  let start = 0;
+  let end = 0;
+  for (const [index, id] of before.entries()) {
+    end = Math.max(end, approvedRank.get(id)!, latestRank.get(id)!);
+    if (index < end) {
+      continue;
+    }
+    const hostRange = latest.slice(start, end + 1);
+    const approvedRange = approved.slice(start, end + 1);
+    const baseRange = before.slice(start, end + 1);
+    if (baseRange.every((id, i) => id === hostRange[i])) {
+      result.push(...approvedRange);
+    } else if (baseRange.every((id, i) => id === approvedRange[i])) {
+      result.push(...hostRange);
+    } else {
+      // Each pair has one precedence constraint. A change on either side
+      // takes precedence over the unchanged baseline relation.
+      const incoming = new Map(baseRange.map((id) => [id, 0]));
+      for (const [i, left] of baseRange.entries()) {
+        for (let j = i + 1; j < baseRange.length; j++) {
+          const right = baseRange[j];
+          const follows =
+            approvedRank.get(left)! > approvedRank.get(right)! ||
+            latestRank.get(left)! > latestRank.get(right)!;
+          const later = follows ? left : right;
+          incoming.set(later, incoming.get(later)! + 1);
+        }
+      }
+
+      // In a complete precedence graph, an indegree-sorted prefix with
+      // exactly n*(n-1)/2 incoming edges has no incoming edges from outside.
+      // The smallest such prefixes isolate cycles for host-order fallback.
+      const byIncoming = [...baseRange].sort(
+        (a, b) => incoming.get(a)! - incoming.get(b)!,
+      );
+      let edges = 0;
+      let componentStart = 0;
+      for (const [i, id] of byIncoming.entries()) {
+        edges += incoming.get(id)!;
+        if (edges === (i * (i + 1)) / 2) {
+          const component = byIncoming
+            .slice(componentStart, i + 1)
+            .sort((a, b) => latestRank.get(a)! - latestRank.get(b)!);
+          result.push(...component);
+          componentStart = i + 1;
+        }
+      }
+    }
+    start = end + 1;
+  }
+  return result;
+};
 
 const isUIConfig = (ui: AppProps["ui"]): ui is UIConfig =>
   typeof ui === "object" && ui !== null;
@@ -781,6 +973,9 @@ class App extends React.Component<AppProps, AppState> {
   /** offsets of `elementRenderOverrides`; keeps its identity while they don't change */
   private elementRenderOffsets: ElementRenderOffsets = new Map();
   private renderOverridesUpdatePending = false;
+  private pendingActionAppState: Partial<
+    Pick<AppState, keyof ObservedAppState>
+  > | null = null;
 
   private getRenderOverrideConfig = () => ({
     elementRenderOverrides: this.elementRenderOverrides,
@@ -897,7 +1092,7 @@ class App extends React.Component<AppProps, AppState> {
     this.library = new Library(this);
     this.actionManager = new ActionManager(
       this.syncActionResult,
-      () => this.state,
+      this.getActionAppState,
       () => this.scene.getElementsIncludingDeleted(),
       this,
     );
@@ -3145,16 +3340,636 @@ class App extends React.Component<AppProps, AppState> {
     });
   };
 
-  public syncActionResult = withBatchedUpdates((actionResult: ActionResult) => {
+  // Action results can spread their input state, including values written
+  // earlier in the React batch. History baselines are owned by Store.
+  private getActionAppState = (): AppState =>
+    this.pendingActionAppState
+      ? { ...this.state, ...this.pendingActionAppState }
+      : this.state;
+
+  private trackActionAppState(appState?: Partial<AppState> | null) {
+    const current = this.getActionAppState();
+    const updates: Partial<ObservedAppState> = {};
+    if (!appState) {
+      return { current, updates };
+    }
+    const state = { ...current, ...appState };
+    const observed = getObservedAppState(state);
+    for (const key of Object.keys(observed) as (keyof ObservedAppState)[]) {
+      if (Object.prototype.hasOwnProperty.call(appState, key)) {
+        Object.assign((this.pendingActionAppState ??= {}), {
+          [key]: state[key],
+        });
+        const value = observed[key];
+        Object.assign(updates, {
+          [key]: value && typeof value === "object" ? { ...value } : value,
+        });
+      }
+    }
+    return { current, updates };
+  }
+
+  private recordHostLabelRevision(
+    draft: NonNullable<AppText["newShapeLabelDraft"]>,
+    visible: ExcalidrawTextElement,
+    incoming: ExcalidrawTextElement,
+    confirmNonemptyDraft = false,
+  ) {
+    const committed = this.store.snapshot.elements.get(incoming.id);
+    const previous =
+      draft.hostLabel ??
+      (committed && isTextElement(committed) && !committed.isDeleted
+        ? committed
+        : undefined);
+    // Layout and wrapped text can change as a side effect of local editing.
+    const authoredKeys = Delta.getDifferences(visible, incoming, true).filter(
+      (key): key is keyof ExcalidrawTextElement =>
+        !isElementVersionField(key) &&
+        !["x", "y", "width", "height", "text", "index"].includes(key) &&
+        hasElementFieldChange(
+          visible[key as keyof ExcalidrawTextElement],
+          incoming[key as keyof ExcalidrawTextElement],
+        ),
+    );
+    const bodyChanged = authoredKeys.includes("originalText");
+    if (!authoredKeys.length) {
+      return previous?.originalText === incoming.originalText
+        ? previous
+        : undefined;
+    }
+    if (
+      !previous &&
+      !(incoming.originalText.trim() && (bodyChanged || confirmNonemptyDraft))
+    ) {
+      return undefined;
+    }
+
+    const revision = { ...(previous ?? incoming) };
+    for (const key of authoredKeys) {
+      Object.assign(revision, { [key]: incoming[key] });
+    }
+    if (bodyChanged) {
+      revision.text =
+        visible.text === incoming.text ? incoming.originalText : incoming.text;
+      revision.x = incoming.x;
+      revision.y = incoming.y;
+      revision.width = incoming.width;
+      revision.height = incoming.height;
+    }
+
+    draft.hostLabel = deepCopyElement(
+      newElementWith(revision, { version: incoming.version }, true),
+    );
+    return draft.hostLabel;
+  }
+
+  private scheduleDraftSceneUpdate(
+    { current, updates }: ReturnType<App["trackActionAppState"]>,
+    action?: CaptureUpdateActionType,
+    elements?: SceneData["elements"],
+    hostOwnsLabel = false,
+  ) {
+    const draft = this.text.newShapeLabelDraft;
+    const labelId = hostOwnsLabel ? undefined : draft?.labelId;
+    let change: StoreChange = { elements: {}, appState: {} };
+    let hostLabelRevision: ExcalidrawTextElement | undefined;
+    const elementPatches = new Map<
+      string,
+      { element: OrderedExcalidrawElement; versionIncrement: number }
+    >();
+    if (elements && (draft || action)) {
+      // Compute the element change against the live scene at the time of the
+      // call. The scene can still contain the unsaved label and resize.
+      const previous = StoreSnapshot.create(
+        this.scene.getElementsMapIncludingDeleted(),
+        current,
+      );
+      const normalized = syncInvalidIndicesImmutable(elements);
+      const next = previous.maybeClone(
+        action ?? CaptureUpdateAction.EVENTUALLY,
+        normalized,
+        undefined,
+      );
+      change = StoreChange.create(previous, next);
+
+      if (draft) {
+        const label = labelId ? change.elements[labelId] : undefined;
+        const visibleLabel = labelId
+          ? previous.elements.get(labelId)
+          : undefined;
+        if (
+          label &&
+          isTextElement(label) &&
+          !label.isDeleted &&
+          visibleLabel &&
+          isTextElement(visibleLabel)
+        ) {
+          hostLabelRevision = this.recordHostLabelRevision(
+            draft,
+            visibleLabel,
+            label,
+            action === CaptureUpdateAction.NEVER ||
+              action === CaptureUpdateAction.IMMEDIATELY,
+          );
+        }
+        const relatedIds = new Set<string>();
+        for (const binding of normalized?.get(draft.containerId)
+          ?.boundElements ?? []) {
+          if (binding.id === draft.labelId) {
+            continue;
+          }
+          relatedIds.add(binding.id);
+          if (binding.type === "arrow") {
+            const arrow = normalized?.get(binding.id);
+            for (const arrowBinding of arrow?.boundElements ?? []) {
+              relatedIds.add(arrowBinding.id);
+            }
+          }
+        }
+        for (const id of relatedIds) {
+          const element = previous.elements.get(id) ?? change.elements[id];
+          if (element && !draft.elements.has(id)) {
+            draft.elements.set(id, copyShapeLabelDraftElement(element));
+          }
+        }
+
+        for (const [id, element] of Object.entries(change.elements)) {
+          const visible = previous.elements.get(id);
+          const hostElement = draft.elements.get(id);
+          if (
+            !hostElement ||
+            !visible ||
+            (hostOwnsLabel && id === draft.labelId)
+          ) {
+            continue;
+          }
+
+          // A complete host element may echo current layout from the editor.
+          // Keep the host's previous value for each echoed layout field.
+          const projected = { ...element };
+          const incoming = normalized?.get(id) ?? element;
+          const visibleLayout = getShapeLabelLayout(visible);
+          const incomingLayout = getShapeLabelLayout(incoming);
+          const layout = { ...incomingLayout };
+          for (const key of Object.keys(
+            hostElement.layout,
+          ) as (keyof typeof layout)[]) {
+            if (
+              !hasElementFieldChange(visibleLayout[key], incomingLayout[key])
+            ) {
+              Object.assign(layout, { [key]: hostElement.layout[key] });
+            }
+          }
+
+          const boundElements = mergeDraftBindings(
+            hostElement.boundElements,
+            visible.boundElements,
+            element.boundElements,
+            labelId,
+          );
+          Object.assign(projected, layout, { boundElements });
+          if (
+            id === draft.containerId &&
+            projected.height !== hostElement.layout.height
+          ) {
+            draft.hostHeight = projected.height;
+          }
+          draft.elements.set(id, copyShapeLabelDraftElement(projected));
+          elementPatches.set(id, {
+            element: projected,
+            versionIncrement: element.version - visible.version,
+          });
+        }
+      }
+    }
+
+    if (!action) {
+      return;
+    }
+    const previousAppState =
+      action === CaptureUpdateAction.EVENTUALLY
+        ? getObservedAppState(current)
+        : undefined;
+    this.store.scheduleMicroAction({
+      action,
+      resolveChange: (committed) => {
+        const committedLabel = labelId
+          ? committed.elements.get(labelId)
+          : undefined;
+        const capturesHostLabel =
+          hostLabelRevision || (committedLabel && !committedLabel.isDeleted);
+        const draftLabelId = capturesHostLabel ? undefined : labelId;
+        const projectLabelBinding = (container: OrderedExcalidrawElement) => {
+          const bindings = container.boundElements;
+          if (!labelId || !capturesHostLabel) {
+            return bindings;
+          }
+          const keepsLabel = !change.elements[labelId]?.isDeleted;
+          const hasBinding =
+            bindings?.some(({ id }) => id === labelId) ?? false;
+          if (keepsLabel === hasBinding) {
+            return bindings;
+          }
+          return keepsLabel
+            ? [...(bindings ?? []), { type: "text", id: labelId } as const]
+            : bindings?.filter(({ id }) => id !== labelId) ?? null;
+        };
+        const elements: StoreChange["elements"] = {};
+        for (const [id, element] of Object.entries(change.elements)) {
+          if (action === CaptureUpdateAction.EVENTUALLY) {
+            elements[id] = element;
+            continue;
+          }
+          if (id === labelId && !element.isDeleted) {
+            if (
+              hostLabelRevision &&
+              (!committedLabel ||
+                hasElementContentChange(committedLabel, hostLabelRevision))
+            ) {
+              elements[id] = newElementWith(
+                { ...hostLabelRevision, index: element.index },
+                {
+                  version: Math.max(
+                    hostLabelRevision.version,
+                    (committedLabel?.version ?? 0) + 1,
+                  ),
+                },
+                true,
+              );
+            }
+            continue;
+          }
+          if (id === draftLabelId) {
+            continue;
+          }
+          const before = committed.elements.get(id);
+          const patch = elementPatches.get(id);
+          if (!before || !patch) {
+            if (before && element.version <= before.version) {
+              continue;
+            }
+            const bindings = element.boundElements;
+            const filtered = bindings?.filter(({ id }) => id !== draftLabelId);
+            elements[id] =
+              filtered && filtered.length !== bindings?.length
+                ? newElementWith(element, {
+                    boundElements: filtered.length ? filtered : null,
+                    version: Math.max(
+                      element.version,
+                      (before?.version ?? 0) + 1,
+                    ),
+                  })
+                : element;
+            continue;
+          }
+
+          const projected =
+            id === draft?.containerId
+              ? {
+                  ...patch.element,
+                  boundElements: projectLabelBinding(patch.element),
+                }
+              : patch.element;
+          if (hasElementContentChange(before, projected)) {
+            // Advance only by this call's changes so the draft still has a
+            // newer version when it is submitted.
+            const version = before.version + patch.versionIncrement;
+            const matchesIncoming =
+              version === element.version &&
+              !hasElementContentChange(projected, element);
+
+            // Different versions of the content must not share a nonce or
+            // ElementsDelta can miss the pending changes on label submission.
+            elements[id] = matchesIncoming
+              ? element
+              : newElementWith(before, {
+                  ...projected,
+                  version,
+                  versionNonce: undefined,
+                });
+          }
+        }
+        // A host revision can change only the text element. Commit its
+        // reverse binding in the same increment even when the shape was echoed.
+        if (
+          action !== CaptureUpdateAction.EVENTUALLY &&
+          capturesHostLabel &&
+          draft &&
+          !elements[draft.containerId]
+        ) {
+          const container = committed.elements.get(draft.containerId);
+          if (container && !container.isDeleted) {
+            const boundElements = projectLabelBinding(container);
+            if (boundElements !== container.boundElements) {
+              elements[container.id] = newElementWith(container, {
+                boundElements,
+              });
+            }
+          }
+        }
+
+        const previous = previousAppState
+          ? StoreSnapshot.create(committed.elements, previousAppState)
+          : committed;
+        const next = StoreSnapshot.create(
+          committed.elements,
+          getObservedAppState({ ...previous.appState, ...updates }),
+        );
+        const appState = next.getChangedAppState(previous);
+        return Object.keys(elements).length || Object.keys(appState).length
+          ? { elements, appState }
+          : null;
+      },
+    });
+  }
+
+  public prepareShapeLabelCapture(
+    draft: NonNullable<AppText["newShapeLabelDraft"]>,
+    snapshot: StoreSnapshot,
+  ) {
+    const ids = [...draft.elements.keys()];
+    if (draft.labelId) {
+      ids.push(draft.labelId);
+    }
+    for (const id of ids) {
+      const live = this.scene.getElement(id);
+      const committed = snapshot.elements.get(id);
+      if (
+        live &&
+        committed &&
+        (live.version <= committed.version ||
+          live.versionNonce === committed.versionNonce) &&
+        hasElementContentChange(committed, live)
+      ) {
+        // A projected revision can catch up with the canvas revision. Bump
+        // the actual scene element before the Store captures the final layout.
+        this.scene.mutateElement(
+          live,
+          { version: Math.max(live.version, committed.version) + 1 },
+          { informMutation: false, isDragging: false },
+        );
+      }
+    }
+  }
+
+  private projectDraftElements(
+    elements: SceneElementsMap,
+    draft: NonNullable<AppText["newShapeLabelDraft"]>,
+    {
+      committed,
+      keepLabel = false,
+    }: { committed?: StoreSnapshot; keepLabel?: boolean } = {},
+  ) {
+    const labelId = keepLabel ? undefined : draft.labelId;
+    const projected = new Map(elements) as SceneElementsMap;
+    const committedLabel = labelId
+      ? committed?.elements.get(labelId)
+      : undefined;
+    // A canvas capture includes the latest host revision, including the first
+    // publication of a new label and its binding to the container.
+    const liveLabel = labelId ? projected.get(labelId) : undefined;
+    if (labelId && liveLabel) {
+      const hostLabel = draft.hostLabel;
+      if (
+        committed &&
+        hostLabel &&
+        !liveLabel.isDeleted &&
+        (!committedLabel || hasElementContentChange(committedLabel, hostLabel))
+      ) {
+        projected.set(
+          labelId,
+          newElementWith(
+            { ...hostLabel, index: liveLabel.index },
+            {
+              version: Math.max(
+                (committedLabel?.version ?? 0) + 1,
+                hostLabel.version,
+              ),
+            },
+            true,
+          ),
+        );
+      } else if (committedLabel) {
+        projected.set(labelId, committedLabel);
+      } else {
+        projected.delete(labelId);
+      }
+    }
+    const capturedLabel = labelId ? projected.get(labelId) : undefined;
+    for (const [id, live] of projected) {
+      if (id === draft.labelId) {
+        continue;
+      }
+      const host = draft.elements.get(id);
+      const bindings = (host ?? live).boundElements;
+      const filtered = bindings?.filter((binding) => binding.id !== labelId);
+      const previous = committed?.elements.get(id);
+      const labelBinding =
+        capturedLabel &&
+        !capturedLabel.isDeleted &&
+        isTextElement(capturedLabel) &&
+        capturedLabel.containerId === id &&
+        !live.isDeleted
+          ? { id: capturedLabel.id, type: "text" as const }
+          : undefined;
+      if (!host && !labelBinding && filtered?.length === bindings?.length) {
+        continue;
+      }
+
+      // Keep current scene properties and remove only the editor's layout and
+      // unpublished label binding from the capture.
+      const element = {
+        ...live,
+        ...host?.layout,
+        boundElements: labelBinding
+          ? [...(filtered ?? []), labelBinding]
+          : filtered?.length === bindings?.length
+          ? bindings
+          : filtered?.length
+          ? filtered
+          : null,
+      };
+      if (previous && !hasElementContentChange(previous, element)) {
+        projected.set(id, previous);
+      } else if (
+        hasElementContentChange(live, element) ||
+        (previous &&
+          (live.version <= previous.version ||
+            live.versionNonce === previous.versionNonce))
+      ) {
+        projected.set(
+          id,
+          newElementWith(
+            element,
+            {
+              version: committed
+                ? Math.max(element.version, (previous?.version ?? 0) + 1)
+                : live.version + 1,
+            },
+            true,
+          ),
+        );
+      }
+    }
+    return projected;
+  }
+
+  private discardInvalidShapeLabel() {
+    const draft = this.text.newShapeLabelDraft;
+    if (!draft || !this.text.discardInvalidShapeLabel()) {
+      return;
+    }
+
+    this.setState({ editingTextElement: null, newElement: null });
+    const label = draft.labelId
+      ? this.scene.getNonDeletedElement(draft.labelId)
+      : null;
+    if (label && !isTextElement(label)) {
+      return;
+    }
+    const keepLabel = !!label?.originalText.trim();
+    if (keepLabel && label?.containerId === draft.containerId) {
+      return;
+    }
+
+    // Drop the previous container's draft layout. An explicit nonempty
+    // rebind or detach keeps the host's label and its new bindings.
+    const live = this.scene.getElementsMapIncludingDeleted();
+    const projected = this.projectDraftElements(live, draft, { keepLabel });
+    const restored = [...projected.values()]
+      .filter((element) => live.get(element.id) !== element)
+      .map((element) => deepCopyElement(element));
+    this.store.scheduleMicroAction({
+      action: CaptureUpdateAction.NEVER,
+      resolveChange: (snapshot) => {
+        const elements: StoreChange["elements"] = {};
+        for (const element of restored) {
+          const committed = snapshot.elements.get(element.id);
+          if (committed && !hasElementContentChange(committed, element)) {
+            elements[element.id] = element;
+          }
+        }
+        // Keep revision bumps from draft cleanup out of undo without
+        // absorbing any independent host edits into this update.
+        return Object.keys(elements).length ? { elements, appState: {} } : null;
+      },
+    });
+    this.scene.replaceAllElements([...projected.values()]);
+  }
+
+  public syncActionResult = (actionResult: ActionResult) => {
     if (this.unmounted || actionResult === false) {
       return;
     }
 
-    this.store.scheduleAction(actionResult.captureUpdate);
+    // Open File returns a file map even when no files need replacing.
+    const replacingScene =
+      !!actionResult.elements &&
+      actionResult.captureUpdate === CaptureUpdateAction.IMMEDIATELY &&
+      (actionResult.replaceFiles || !!actionResult.files);
+    if (replacingScene) {
+      // The live scene changes synchronously. Finish the React update and its
+      // Store commit before input can act on the newly loaded scene.
+      flushSync(() => this.applyActionResult(actionResult, true));
+    } else {
+      this.applyBatchedActionResult(actionResult);
+    }
+  };
+
+  private applyBatchedActionResult = withBatchedUpdates(
+    (actionResult: Exclude<ActionResult, false>) =>
+      this.applyActionResult(actionResult),
+  );
+
+  private applyActionResult(
+    actionResult: Exclude<ActionResult, false>,
+    replacingScene = false,
+  ) {
+    const draft = this.text.newShapeLabelDraft;
+    if (replacingScene && actionResult.elements) {
+      // Repair old and new indices together so Undo can restore the old scene.
+      // Keep the repair ahead of the replacement without recording an edit.
+      const previous = this.scene.getElementsIncludingDeleted();
+      if (draft) {
+        const projected = previous.map((element) => ({ ...element }));
+        syncInvalidIndices([...projected, ...actionResult.elements]);
+        this.scheduleDraftSceneUpdate(
+          this.trackActionAppState(),
+          CaptureUpdateAction.NEVER,
+          projected,
+        );
+        this.text.discardNewShapeLabel();
+      } else {
+        syncInvalidIndices([...previous, ...actionResult.elements]);
+        this.store.scheduleMicroAction({
+          action: CaptureUpdateAction.NEVER,
+          elements: previous,
+          appState: undefined,
+        });
+      }
+    }
+
+    let actionAppState: Partial<AppState> = replacingScene
+      ? { ...actionResult.appState, newElement: null, isLoading: false }
+      : actionResult.appState || {};
+    let editingTextElement = replacingScene
+      ? null
+      : actionAppState.editingTextElement || null;
+    if (actionResult.elements && editingTextElement) {
+      const editingTextElementId = editingTextElement.id;
+      const nextElement = actionResult.elements.find(
+        (element) => element.id === editingTextElementId,
+      );
+      editingTextElement =
+        nextElement &&
+        isNonDeletedElement(nextElement) &&
+        isTextElement(nextElement)
+          ? nextElement
+          : null;
+    }
+
+    if (actionResult.appState && (draft || this.pendingActionAppState)) {
+      const state = this.getActionAppState();
+      const current = getObservedAppState(state);
+      const next = getObservedAppState({
+        ...state,
+        ...actionAppState,
+        name: actionAppState.name ?? state.name,
+      });
+      const changedKeys = new Set(Delta.getRightDifferences(current, next));
+      actionAppState = { ...actionAppState };
+      for (const key of Object.keys(current) as (keyof ObservedAppState)[]) {
+        if (!changedKeys.has(key)) {
+          // Action results often echo unchanged fields from their input.
+          delete actionAppState[key];
+        }
+      }
+    }
+    if (
+      actionAppState.name == null &&
+      Object.prototype.hasOwnProperty.call(actionAppState, "name")
+    ) {
+      // The state updater preserves the previous name in this case.
+      actionAppState = { ...actionAppState };
+      delete actionAppState.name;
+    }
+    this.trackActionAppState(
+      actionResult.appState ? actionAppState : undefined,
+    );
+
+    // Leave text property edits in the draft until the label is submitted.
+    const deferCapture =
+      actionResult.elements &&
+      editingTextElement &&
+      editingTextElement.id === draft?.labelId;
+    this.store.scheduleAction(
+      deferCapture
+        ? CaptureUpdateAction.EVENTUALLY
+        : actionResult.captureUpdate,
+    );
 
     let didUpdate = false;
 
-    let editingTextElement: AppState["editingTextElement"] | null = null;
     if (actionResult.elements) {
       this.scene.replaceAllElements(actionResult.elements);
       didUpdate = true;
@@ -3165,12 +3980,11 @@ class App extends React.Component<AppProps, AppState> {
       this.addNewImagesToImageCache();
     }
 
-    if (actionResult.appState || editingTextElement || this.state.contextMenu) {
+    if (actionResult.appState || replacingScene || this.state.contextMenu) {
       let viewModeEnabled = actionResult?.appState?.viewModeEnabled || false;
       let zenModeEnabled = actionResult?.appState?.zenModeEnabled || false;
       const theme =
         actionResult?.appState?.theme || this.props.theme || THEME.LIGHT;
-      const name = actionResult?.appState?.name ?? this.state.name;
       const errorMessage =
         actionResult?.appState?.errorMessage ?? this.state.errorMessage;
       if (typeof this.props.viewModeEnabled !== "undefined") {
@@ -3187,25 +4001,7 @@ class App extends React.Component<AppProps, AppState> {
         zenModeEnabled = this.props.zenModeEnabled;
       }
 
-      editingTextElement = actionResult.appState?.editingTextElement || null;
-
-      // make sure editingTextElement points to latest element reference
-      if (actionResult.elements && editingTextElement) {
-        const editingTextElementId = editingTextElement.id;
-        const nextElement = actionResult.elements.find(
-          (element) => element.id === editingTextElementId,
-        );
-        editingTextElement =
-          nextElement &&
-          isNonDeletedElement(nextElement) &&
-          isTextElement(nextElement)
-            ? nextElement
-            : null;
-      }
-
       this.setState((prevAppState) => {
-        const actionAppState = actionResult.appState || {};
-
         return {
           ...prevAppState,
           ...actionAppState,
@@ -3217,7 +4013,7 @@ class App extends React.Component<AppProps, AppState> {
           viewModeEnabled,
           zenModeEnabled,
           theme,
-          name,
+          name: actionAppState.name ?? prevAppState.name,
           errorMessage,
         };
       });
@@ -3228,7 +4024,7 @@ class App extends React.Component<AppProps, AppState> {
     if (!didUpdate) {
       this.scene.triggerUpdate();
     }
-  });
+  }
 
   public scheduleCapture = () => this.store.scheduleCapture();
 
@@ -3571,6 +4367,8 @@ class App extends React.Component<AppProps, AppState> {
    */
   private resetScene = withBatchedUpdates(
     (opts?: { resetLoadingState: boolean }) => {
+      this.text.discardNewShapeLabel();
+      this.pendingActionAppState = null;
       this.elementRenderOverrides = new Map();
       this.elementRenderOffsets = new Map();
       this.scene.replaceAllElements([]);
@@ -3921,6 +4719,7 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   public componentWillUnmount() {
+    this.text.discardNewShapeLabel();
     // we're recreating the api object reference so that the
     // <ExcalidrawAPIContext.Provider/> picks up on it
     this.api = { ...this.api, isDestroyed: true };
@@ -4322,6 +5121,8 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
+    this.pendingActionAppState = null;
+
     // must be updated *before* state change listeners are triggered below
     if (!this._initialized && !this.state.isLoading) {
       this._initialized = true;
@@ -4342,6 +5143,7 @@ class App extends React.Component<AppProps, AppState> {
 
     this.appStateObserver.flush(prevState);
 
+    this.discardInvalidShapeLabel();
     this.updateEmbeddables();
     const elements = this.scene.getElementsIncludingDeleted();
     const elementsMap = this.scene.getElementsMapIncludingDeleted();
@@ -4515,7 +5317,15 @@ class App extends React.Component<AppProps, AppState> {
       this.setState({ scrolledOutside });
     }
 
-    this.store.commit(elementsMap, this.state);
+    const draft = this.text.newShapeLabelDraft;
+    this.store.commit(
+      elementsMap,
+      this.state,
+      draft
+        ? (committed) =>
+            this.projectDraftElements(elementsMap, draft, { committed })
+        : undefined,
+    );
 
     // Do not notify consumers if we're still loading the scene. Among other
     // potential issues, this fixes a case where the tab isn't focused during
@@ -4659,6 +5469,16 @@ class App extends React.Component<AppProps, AppState> {
         ? this.viewport.lastPosition.y
         : this.state.height / 2 + this.state.offsetTop;
 
+    const { editingTextElement } = this.state;
+    const submitLabel =
+      editingTextElement &&
+      this.text.isEditingNewShapeLabel(editingTextElement.id)
+        ? this.text.textWysiwygSubmitHandler
+        : null;
+    const beforeInsertion = submitLabel
+      ? this.scene.getElementsIncludingDeleted().map(deepCopyElement)
+      : null;
+
     const duplication = this.duplicate.duplicateAtSceneCoords(
       elements,
       viewportCoordsToSceneCoords({ clientX, clientY }, this.state),
@@ -4672,8 +5492,420 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    const { nextElements, duplicatedElements } = duplication;
+    let { nextElements, duplicatedElements } = duplication;
+    if (submitLabel && beforeInsertion) {
+      const approved = nextElements.map(deepCopyElement);
+      const insertedIds = new Set(duplicatedElements.map(({ id }) => id));
+      submitLabel();
+      nextElements = this.rebaseApprovedInsertion(beforeInsertion, approved);
+      duplicatedElements = nextElements.filter(
+        (element): element is NonDeletedExcalidrawElement =>
+          !element.isDeleted && insertedIds.has(element.id),
+      );
+    }
 
+    const insert = () =>
+      this.applyPastedOrLibraryElements(nextElements, duplicatedElements, opts);
+    if (submitLabel) {
+      // The label has its own history entry. Commit the insertion before input
+      // responding to the new scene can undo the label instead.
+      flushSync(insert);
+    } else {
+      insert();
+    }
+  };
+
+  private rebaseApprovedInsertion(
+    beforeInsertion: readonly ExcalidrawElement[],
+    approved: readonly ExcalidrawElement[],
+  ) {
+    const beforeById = arrayToMap(beforeInsertion);
+    const approvedById = arrayToMap(approved);
+    const latest = this.scene.getElementsIncludingDeleted();
+    const latestById = this.scene.getElementsMapIncludingDeleted();
+    const textOwners = {
+      before: getInsertionTextOwners(beforeById),
+      approved: getInsertionTextOwners(approvedById),
+      latest: getInsertionTextOwners(latestById),
+    };
+    const hostTextChanges = new Set<string>();
+    for (const [containerId, labelId] of textOwners.latest) {
+      if (textOwners.before.get(containerId) !== labelId) {
+        hostTextChanges.add(containerId);
+        hostTextChanges.add(labelId);
+      }
+    }
+
+    const next = latest.flatMap<ExcalidrawElement>((live) => {
+      const before = beforeById.get(live.id);
+      const planned = approvedById.get(live.id);
+      // A later deletion wins. A preexisting tombstone can still be revived.
+      if (
+        !before ||
+        (live.isDeleted && (!before.isDeleted || planned?.isDeleted !== false))
+      ) {
+        return [live];
+      }
+
+      // Omission and soft deletion use the same conflict rule. Version
+      // echoes alone do not preserve an element against an approved deletion.
+      const hostKeptElement =
+        (!planned || planned.isDeleted) &&
+        (hostTextChanges.has(live.id) || hasElementContentChange(before, live));
+      if (!planned) {
+        return hostKeptElement ? [live] : [];
+      }
+
+      const updates: Mutable<ElementUpdate<ExcalidrawElement>> = {};
+      for (const key of Delta.getDifferences(before, planned, true)) {
+        const field = key as keyof ExcalidrawElement;
+        if (
+          isElementVersionField(key) ||
+          key === "index" ||
+          (key === "isDeleted" && planned.isDeleted && hostKeptElement) ||
+          !hasElementFieldChange(before[field], planned[field])
+        ) {
+          continue;
+        }
+        if (key === "boundElements") {
+          updates.boundElements = mergeDraftBindings(
+            live.boundElements,
+            before.boundElements,
+            planned.boundElements,
+          );
+        } else if (!hasElementFieldChange(before[field], live[field])) {
+          Object.assign(updates, { [field]: planned[field] });
+        }
+      }
+      return [Object.assign({}, live, updates)];
+    });
+
+    // Host additions and tombstones keep their slots.
+    const nextById = arrayToMap(next);
+    const shared = ({ id }: ExcalidrawElement) =>
+      beforeById.get(id)?.isDeleted === false &&
+      approvedById.get(id)?.isDeleted === false &&
+      nextById.get(id)?.isDeleted === false;
+    const mergedOrder = mergeInsertionOrder(
+      beforeInsertion.filter(shared).map(({ id }) => id),
+      approved.filter(shared).map(({ id }) => id),
+      next.filter(shared).map(({ id }) => id),
+    );
+    const movedIds = new Set<string>();
+    let slot = 0;
+    for (const [index, element] of next.entries()) {
+      if (shared(element)) {
+        const id = mergedOrder[slot++];
+        if (id !== element.id) {
+          next[index] = nextById.get(id)!;
+          movedIds.add(id);
+        }
+      }
+    }
+
+    // Locate runs against the same host-ordered skeleton. If anchors cross,
+    // later runs share the earlier gap instead of overtaking preceding runs.
+    const hostPositions = new Map(next.map(({ id }, index) => [id, index]));
+    const additionsByGap = new Map<number, ExcalidrawElement[]>();
+    let run: ExcalidrawElement[] = [];
+    let gap = 0;
+    let preceding = -1;
+    let leadingRun = false;
+    const insertRun = (following = preceding + 1) => {
+      if (!run.length) {
+        return;
+      }
+      gap = leadingRun ? 0 : Math.max(gap, following);
+      const additions = additionsByGap.get(gap) ?? [];
+      for (const element of run) {
+        additions.push(element);
+      }
+      additionsByGap.set(gap, additions);
+      run = [];
+      leadingRun = false;
+    };
+    for (const [index, element] of approved.entries()) {
+      if (!beforeById.has(element.id) && !nextById.has(element.id)) {
+        movedIds.add(element.id);
+        run.push(element);
+        leadingRun ||= index === 0;
+      } else if (nextById.get(element.id)?.isDeleted === false) {
+        const following = hostPositions.get(element.id)!;
+        insertRun(following);
+        preceding = following;
+      }
+    }
+    insertRun();
+    const ordered = next.flatMap((element, index) => [
+      ...(additionsByGap.get(index) ?? []),
+      element,
+    ]);
+    ordered.push(...(additionsByGap.get(next.length) ?? []));
+
+    const consistent = this.reconcileInsertionBindings(
+      ordered,
+      beforeById,
+      approvedById,
+      latestById,
+      textOwners,
+      movedIds,
+    );
+    const moved = arrayToMap(consistent.filter(({ id }) => movedIds.has(id)));
+    return syncMovedIndices(consistent, moved).map((element) => {
+      const live = latestById.get(element.id);
+      if (live && !hasElementContentChange(live, element)) {
+        return live;
+      }
+      const committed = this.store.snapshot.elements.get(element.id);
+      return newElementWith(
+        element,
+        {
+          version:
+            Math.max(
+              live?.version ?? 0,
+              committed?.version ?? 0,
+              element.version,
+            ) + 1,
+        },
+        true,
+      );
+    });
+  }
+
+  private reconcileInsertionBindings(
+    elements: readonly ExcalidrawElement[],
+    beforeById: ReadonlyMap<string, ExcalidrawElement>,
+    approvedById: ReadonlyMap<string, ExcalidrawElement>,
+    latestById: ReadonlyMap<string, ExcalidrawElement>,
+    textOwners: {
+      before: ReadonlyMap<string, string>;
+      approved: ReadonlyMap<string, string>;
+      latest: ReadonlyMap<string, string>;
+    },
+    movedIds: Set<string>,
+  ) {
+    const byId = arrayToMap(elements);
+    const positions = new Map(elements.map(({ id }, index) => [id, index]));
+    const affected = { arrow: new Set<string>(), text: new Set<string>() };
+    const collectChangedReferences = (
+      previous: ExcalidrawElement["boundElements"],
+      current: ExcalidrawElement["boundElements"],
+    ) => {
+      if (!hasElementFieldChange(previous, current)) {
+        return;
+      }
+      for (const type of ["arrow", "text"] as const) {
+        const counts = new Map<string, number>();
+        for (const [bindings, direction] of [
+          [previous, -1],
+          [current, 1],
+        ] as const) {
+          for (const binding of bindings ?? []) {
+            if (binding.type === type) {
+              counts.set(binding.id, (counts.get(binding.id) ?? 0) + direction);
+            }
+          }
+        }
+        for (const [id, count] of counts) {
+          if (count) {
+            affected[type].add(id);
+          }
+        }
+      }
+    };
+    const activeReferences = (element: ExcalidrawElement | undefined) =>
+      !element || element.isDeleted ? null : element.boundElements;
+    for (const scene of [approvedById, latestById, byId]) {
+      for (const id of new Set([...beforeById.keys(), ...scene.keys()])) {
+        collectChangedReferences(
+          activeReferences(beforeById.get(id)),
+          activeReferences(scene.get(id)),
+        );
+      }
+    }
+
+    // The two proposals can assign different labels to the same text slot.
+    // Resolve ownership before rebuilding backlinks or moving bound labels.
+    const textClaims = new Map<string, string[]>();
+    for (const label of elements) {
+      const container = getInsertionTextContainer(label, byId);
+      if (container) {
+        const claims = textClaims.get(container.id) ?? [];
+        claims.push(label.id);
+        textClaims.set(container.id, claims);
+      }
+    }
+    const detachedLabels = new Set<string>();
+    const containers = new Set([
+      ...textOwners.before.keys(),
+      ...textOwners.approved.keys(),
+      ...textOwners.latest.keys(),
+      ...textClaims.keys(),
+    ]);
+    for (const containerId of containers) {
+      const mergedClaims = textClaims.get(containerId) ?? [];
+      const before = textOwners.before.get(containerId);
+      const approved = textOwners.approved.get(containerId);
+      const latest = textOwners.latest.get(containerId);
+      if (
+        before === approved &&
+        before === latest &&
+        !mergedClaims.some(
+          (id) =>
+            affected.text.has(id) ||
+            getInsertionTextContainer(beforeById.get(id), beforeById)?.id !==
+              containerId,
+        )
+      ) {
+        continue;
+      }
+      const preferred = latest !== before ? latest : approved;
+      const slotWasCleared = before !== undefined && preferred === undefined;
+      const owner = slotWasCleared
+        ? undefined
+        : mergedClaims.find((id) => id === preferred) ?? mergedClaims.sort()[0];
+      for (const id of mergedClaims) {
+        affected.text.add(id);
+        if (id !== owner) {
+          detachedLabels.add(id);
+        }
+      }
+    }
+
+    const expected = new Map<string, Map<string, BoundElement>>();
+    const addReference = (
+      target: string,
+      id: string,
+      type: BoundElement["type"],
+    ) => {
+      const references =
+        expected.get(target) ?? new Map<string, BoundElement>();
+      references.set(id, { id, type });
+      expected.set(target, references);
+    };
+    const labelsAfterContainer = new Map<string, string[]>();
+    const relocatedLabels = new Set<string>();
+    const valid = elements.map((element): ExcalidrawElement => {
+      const next = { ...element };
+      if (next.isDeleted) {
+        return next;
+      }
+      const before = beforeById.get(next.id);
+      if (next.frameId) {
+        const frame = byId.get(next.frameId);
+        const knownFrame =
+          frame ||
+          beforeById.has(next.frameId) ||
+          approvedById.has(next.frameId);
+        if (
+          knownFrame &&
+          (!frame || frame.isDeleted || !isFrameLikeElement(frame))
+        ) {
+          Object.assign(next, { frameId: null });
+        }
+      }
+      if (isTextElement(next)) {
+        const container = detachedLabels.has(next.id)
+          ? null
+          : getInsertionTextContainer(next, byId);
+        const outOfOrder =
+          container && positions.get(container.id)! > positions.get(next.id)!;
+        if (
+          affected.text.has(next.id) ||
+          !before ||
+          !isTextElement(before) ||
+          before.containerId !== next.containerId ||
+          (next.containerId && !container) ||
+          outOfOrder
+        ) {
+          affected.text.add(next.id);
+          if (container) {
+            addReference(container.id, next.id, "text");
+          } else {
+            Object.assign(next, { containerId: null });
+          }
+        }
+        if (outOfOrder) {
+          const labels = labelsAfterContainer.get(container.id) ?? [];
+          labels.push(next.id);
+          labelsAfterContainer.set(container.id, labels);
+          relocatedLabels.add(next.id);
+          movedIds.add(next.id);
+        }
+      }
+      if (isArrowElement(next)) {
+        const isValidTarget = (binding: typeof next.startBinding) => {
+          const target = binding && byId.get(binding.elementId);
+          return target && !target.isDeleted && isBindableElement(target);
+        };
+        if (
+          affected.arrow.has(next.id) ||
+          !before ||
+          !isArrowElement(before) ||
+          hasElementFieldChange(before.startBinding, next.startBinding) ||
+          hasElementFieldChange(before.endBinding, next.endBinding) ||
+          [next.startBinding, next.endBinding].some(
+            (binding) => binding && !isValidTarget(binding),
+          )
+        ) {
+          affected.arrow.add(next.id);
+          const validateBinding = (binding: typeof next.startBinding) => {
+            if (!binding || !isValidTarget(binding)) {
+              return null;
+            }
+            addReference(binding.elementId, next.id, "arrow");
+            return binding;
+          };
+          Object.assign(next, {
+            startBinding: validateBinding(next.startBinding),
+            endBinding: validateBinding(next.endBinding),
+          });
+        }
+      }
+      return next;
+    });
+
+    const consistent = valid.map((element): ExcalidrawElement => {
+      const required = expected.get(element.id);
+      const bindings = element.boundElements?.filter(({ type, id }) => {
+        const target = byId.get(id);
+        if (
+          (beforeById.has(id) || approvedById.has(id) || target) &&
+          (!target || target.isDeleted)
+        ) {
+          return false;
+        }
+        if (!affected[type].has(id)) {
+          return true;
+        }
+        return required?.get(id)?.type === type && required.delete(id);
+      });
+      if (element.isDeleted || (!bindings && !required)) {
+        return element;
+      }
+      return {
+        ...element,
+        boundElements: [...(bindings ?? []), ...(required?.values() ?? [])],
+      };
+    });
+    const consistentById = arrayToMap(consistent);
+    return consistent.flatMap((element) =>
+      relocatedLabels.has(element.id)
+        ? []
+        : [
+            element,
+            ...(labelsAfterContainer.get(element.id) ?? []).map(
+              (id) => consistentById.get(id)!,
+            ),
+          ],
+    );
+  }
+
+  private applyPastedOrLibraryElements(
+    nextElements: readonly ExcalidrawElement[],
+    duplicatedElements: readonly NonDeletedExcalidrawElement[],
+    opts: { files: BinaryFiles | null; fit?: SetViewportOptions["fit"] },
+  ) {
     this.scene.replaceAllElements(nextElements);
 
     duplicatedElements.forEach((newElement) => {
@@ -4747,7 +5979,7 @@ class App extends React.Component<AppProps, AppState> {
         offsets: { ui: true },
       });
     }
-  };
+  }
 
   setAppState: React.Component<any, AppState>["setState"] = (
     state,
@@ -4907,13 +6139,26 @@ class App extends React.Component<AppProps, AppState> {
     this.setState({ toast });
   };
 
-  private showSceneReplacedToast() {
-    this.setToast({
-      message: t("fileDrop.replacedToast", {
-        shortcut: getShortcutKey("CtrlOrCmd+Z"),
-      }),
-      closable: true,
-      duration: 8000,
+  private replaceSceneFromFile(
+    scene: RestoredDataState,
+    showUndoToast = false,
+  ) {
+    this.syncActionResult({
+      ...scene,
+      appState: showUndoToast
+        ? {
+            ...scene.appState,
+            toast: {
+              message: t("fileDrop.replacedToast", {
+                shortcut: getShortcutKey("CtrlOrCmd+Z"),
+              }),
+              closable: true,
+              duration: 8000,
+            },
+          }
+        : scene.appState,
+      replaceFiles: true,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
     });
   }
 
@@ -5010,9 +6255,44 @@ class App extends React.Component<AppProps, AppState> {
        */
       captureUpdate?: SceneData["captureUpdate"];
     }) => {
-      const { elements, appState, collaborators, captureUpdate } = sceneData;
+      const { appState, collaborators, captureUpdate } = sceneData;
+      const incoming = sceneData.elements;
+      const disposition = incoming
+        ? this.text.getIncomingShapeLabelDisposition(incoming)
+        : null;
+      const draftLabelId = this.text.newShapeLabelDraft?.labelId;
+      const elements =
+        incoming &&
+        (disposition === "discard" || disposition === "detach") &&
+        draftLabelId
+          ? incoming
+              .filter(
+                ({ id }) => disposition !== "discard" || id !== draftLabelId,
+              )
+              .map((element) => {
+                if (element.id === draftLabelId && isTextElement(element)) {
+                  return newElementWith(element, { containerId: null });
+                }
+                const bindings = element.boundElements?.filter(
+                  ({ id }) => id !== draftLabelId,
+                );
+                return bindings?.length !== element.boundElements?.length
+                  ? newElementWith(element, {
+                      boundElements: bindings?.length ? bindings : null,
+                    })
+                  : element;
+              })
+          : incoming;
 
-      if (captureUpdate) {
+      const pendingAppState = this.trackActionAppState(appState);
+      if (this.text.newShapeLabelDraft) {
+        this.scheduleDraftSceneUpdate(
+          pendingAppState,
+          captureUpdate,
+          elements,
+          disposition === "preserve" || disposition === "detach",
+        );
+      } else if (captureUpdate) {
         const nextElements = elements ? elements : undefined;
         const observedAppState = appState
           ? getObservedAppState({
@@ -5034,6 +6314,7 @@ class App extends React.Component<AppProps, AppState> {
 
       if (elements) {
         this.scene.replaceAllElements(elements);
+        this.discardInvalidShapeLabel();
       }
 
       if (collaborators) {
@@ -5092,10 +6373,57 @@ class App extends React.Component<AppProps, AppState> {
     updates: ElementUpdate<TElement>,
     informMutation = true,
   ) => {
-    return this.scene.mutateElement(element, updates, {
-      informMutation,
+    const draft = this.text.newShapeLabelDraft;
+    const draftElement = draft?.elements.get(element.id);
+    const isDraftLabel = draft?.labelId === element.id;
+    const live = this.scene.getElement(element.id);
+    const before =
+      live === element && (draftElement || isDraftLabel)
+        ? deepCopyElement(live)
+        : undefined;
+    this.scene.mutateElement(element, updates, {
+      informMutation: informMutation && !before,
       isDragging: false,
     });
+    if (draft && before && live && before.version !== live.version) {
+      if (draftElement) {
+        const previous = getShapeLabelLayout(before);
+        const next = getShapeLabelLayout(live);
+        const layout = { ...draftElement.layout };
+        for (const key of Object.keys(next) as (keyof typeof next)[]) {
+          if (hasElementFieldChange(previous[key], next[key])) {
+            Object.assign(layout, { [key]: next[key] });
+          }
+        }
+        if (
+          element.id === draft.containerId &&
+          previous.height !== next.height
+        ) {
+          draft.hostHeight = next.height;
+        }
+        draft.elements.set(element.id, {
+          layout,
+          boundElements: mergeDraftBindings(
+            draftElement.boundElements,
+            before.boundElements,
+            live.boundElements,
+            draft.labelId,
+          ),
+        });
+      }
+      if (
+        isDraftLabel &&
+        isTextElement(before) &&
+        isTextElement(live) &&
+        !live.isDeleted
+      ) {
+        this.recordHostLabelRevision(draft, before, live);
+      }
+      if (informMutation) {
+        this.scene.triggerUpdate();
+      }
+    }
+    return element;
   };
 
   public triggerRender = (
@@ -10833,16 +12161,7 @@ class App extends React.Component<AppProps, AppState> {
             });
             return;
           }
-          this.syncActionResult({
-            ...scene,
-            appState: {
-              ...(scene.appState || this.state),
-              isLoading: false,
-            },
-            replaceFiles: true,
-            captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-          });
-          this.showSceneReplacedToast();
+          this.replaceSceneFromFile(scene, true);
           return;
         }
       }
@@ -10904,9 +12223,10 @@ class App extends React.Component<AppProps, AppState> {
       const { file, fileHandle } = fileItems[0];
       if (file) {
         // Attempt to parse an excalidraw/excalidrawlib file
-        if (await this.loadFileToCanvas(file, fileHandle, insertPosition)) {
-          this.showSceneReplacedToast();
-        }
+        await this.loadFileToCanvas(file, fileHandle, {
+          insertPosition,
+          showUndoToast: true,
+        });
       }
     }
 
@@ -10937,7 +12257,13 @@ class App extends React.Component<AppProps, AppState> {
   loadFileToCanvas = async (
     file: File,
     fileHandle: FileSystemFileHandle | null,
-    insertPosition?: { clientX: number; clientY: number },
+    {
+      insertPosition,
+      showUndoToast,
+    }: {
+      insertPosition?: { clientX: number; clientY: number };
+      showUndoToast?: boolean;
+    } = {},
   ) => {
     file = await normalizeFile(file);
     try {
@@ -10986,27 +12312,7 @@ class App extends React.Component<AppProps, AppState> {
           });
           return;
         }
-        // restore the fractional indices by mutating elements
-        syncInvalidIndices(elements.concat(ret.data.elements));
-
-        // don't capture and only update the store snapshot for old elements,
-        // otherwise we would end up with duplicated fractional indices on undo
-        this.store.scheduleMicroAction({
-          action: CaptureUpdateAction.NEVER,
-          elements,
-          appState: undefined,
-        });
-
-        this.setState({ isLoading: true });
-        this.syncActionResult({
-          ...ret.data,
-          appState: {
-            ...(ret.data.appState || this.state),
-            isLoading: false,
-          },
-          replaceFiles: true,
-          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-        });
+        this.replaceSceneFromFile(ret.data, showUndoToast);
         return true;
       } else if (ret.type === MIME_TYPES.excalidrawlib) {
         await this.library

@@ -15,8 +15,9 @@ import type { ExcalidrawElement } from "@excalidraw/element/types";
 
 import { actionChangeViewBackgroundColor } from "../actions/actionCanvas";
 import { actionLoadScene } from "../actions/actionExport";
+import { createPasteEvent, serializeAsClipboardJSON } from "../clipboard";
 import * as filesystem from "../data/filesystem";
-import { serializeAsJSON } from "../data/json";
+import { serializeAsJSON, serializeLibraryAsJSON } from "../data/json";
 import { Excalidraw } from "../index";
 
 import { API } from "./helpers/api";
@@ -2610,6 +2611,328 @@ describe("concurrent insertion edits", () => {
     [out[i], out[j]] = [out[j], out[i]];
     return out;
   };
+
+  it.each([
+    { entry: "drop", bound: false, destination: "C" },
+    { entry: "drop", bound: true, destination: "C" },
+    { entry: "drop", bound: true, destination: "C", inverted: true },
+    { entry: "drop", bound: true, destination: "detached" },
+    { entry: "drop", bound: true, destination: "deleted anchor" },
+    { entry: "drop", bound: true, destination: "soft-deleted target" },
+    { entry: "drop", bound: true, destination: "hard-deleted target" },
+    { entry: "paste", bound: true, destination: "C" },
+    { entry: "library", bound: true, destination: "C" },
+  ])(
+    "keeps insertion order and final text bindings ($entry, bound=$bound, host=$destination, inverted=$inverted)",
+    async ({ entry, bound, destination, inverted }) => {
+      const removedTarget = destination.endsWith("deleted target");
+      let a = "";
+      let b = "";
+      let c = "";
+      let existingText = "";
+      let draftId = "";
+      let insertedShape = "";
+      let insertedPeer = "";
+      let hostApplied = false;
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      const bind = (
+        elements: readonly ExcalidrawElement[],
+        target: string | null,
+      ) =>
+        elements.map((el) => {
+          if (el.type === "text" && el.id === existingText) {
+            return newElementWith(el, { containerId: target });
+          }
+          if (el.id === target) {
+            return newElementWith(el, {
+              boundElements: [
+                ...(el.boundElements ?? []),
+                { id: existingText, type: "text" },
+              ],
+            });
+          }
+          if (el.id === a) {
+            return newElementWith(el, {
+              boundElements: el.boundElements?.filter(
+                ({ id }) => id !== existingText,
+              ),
+            });
+          }
+          return el;
+        });
+
+      const approve = vi.fn((elements: readonly ExcalidrawElement[]) => {
+        const planned = bind(elements, b);
+        const shape = planned.find((el) => el.type === "ellipse")!;
+        const peer = planned.at(-1)!;
+        insertedShape = shape.id;
+        insertedPeer = peer.id;
+        return planned.flatMap((el) => {
+          if (el === shape || el === peer) {
+            return [];
+          }
+          return el.id === b
+            ? [inverted ? peer : shape, el]
+            : el.id === c
+            ? [inverted ? shape : peer, el]
+            : [el];
+        });
+      });
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onDuplicate={approve}
+          onIncrement={onIncrement}
+          onChange={(elements, state) => {
+            if (
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, draftId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            const updated = removedTarget
+              ? elements
+              : bind(elements, destination === "C" ? c : null);
+            const reordered = swap(
+              updated.map((el) => ({ ...el })),
+              b,
+              c,
+            )
+              .filter(
+                (el) => destination !== "hard-deleted target" || el.id !== b,
+              )
+              .map((el) =>
+                (destination === "soft-deleted target" && el.id === b) ||
+                (destination === "deleted anchor" && el.id === c)
+                  ? newElementWith(el, { isDeleted: true })
+                  : el,
+              );
+            h.app.api.updateScene({
+              elements: matrixSyncMovedIndices(
+                reordered,
+                new Map(
+                  reordered
+                    .filter((el) => el.id === b || el.id === c)
+                    .map((el) => [el.id, el]),
+                ),
+              ),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+        />,
+      );
+      a = addShape(480).id;
+      b = addShape(530).id;
+      c = addShape(580).id;
+      const text = API.createElement({
+        type: "text",
+        text: "Previously committed",
+        containerId: a,
+      });
+      existingText = text.id;
+      act(() =>
+        h.app.api.updateScene({
+          elements: bind(
+            [...h.app.scene.getElementsIncludingDeleted(), text],
+            a,
+          ),
+          captureUpdate: CaptureUpdateAction.NEVER,
+        }),
+      );
+
+      const { editor } = await openEmptyLabel(10);
+      draftId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      const shape = API.createElement({
+        type: "ellipse",
+        width: 100,
+        height: 100,
+      });
+      const peer = bound
+        ? API.createElement({
+            type: "text",
+            text: "Inserted label",
+            containerId: shape.id,
+          })
+        : API.createElement({ type: "rectangle", x: 130 });
+      const elements = [
+        bound
+          ? {
+              ...shape,
+              boundElements: [{ id: peer.id, type: "text" as const }],
+            }
+          : shape,
+        peer,
+      ];
+      const file = new h.app.ownerWindow.File(
+        [serializeAsJSON(elements, h.state, {}, "local")],
+        "scene.excalidraw",
+        { type: MIME_TYPES.json },
+      );
+      const inspect = (all: readonly ExcalidrawElement[]) => {
+        const live = all.filter((el) => !el.isDeleted);
+        const label = live.find(({ id }) => id === existingText);
+        const container = live.find(({ id }) => id === insertedShape);
+        const addition = live.find(({ id }) => id === insertedPeer);
+        return {
+          order: live
+            .map(({ id }) => id)
+            .filter((id) =>
+              [a, b, c, insertedShape, insertedPeer].includes(id),
+            ),
+          parent: label?.type === "text" ? label.containerId : undefined,
+          owners: live.flatMap((el) =>
+            (el.boundElements ?? [])
+              .filter(({ id, type }) => id === existingText && type === "text")
+              .map(() => el.id),
+          ),
+          layerValid:
+            container && addition ? container.index! < addition.index! : true,
+          insertedBindingValid:
+            !bound ||
+            !container ||
+            (addition?.type === "text" &&
+              addition.containerId === container.id &&
+              container.boundElements?.filter(
+                ({ id, type }) => id === addition.id && type === "text",
+              ).length === 1),
+        };
+      };
+      const depth = h.history.undoStack.length;
+      const baseline = h.store.snapshot.elements;
+      onIncrement.mockClear();
+      const observe = () => ({
+        result: observeBoth(inspect),
+        editing: h.state.editingTextElement,
+        depth: h.history.undoStack.length,
+        selected: !!h.state.selectedElementIds[insertedShape],
+        increments: onIncrement.mock.calls.map(([increment]) => increment),
+      });
+      let observed: ReturnType<typeof observe>;
+      if (entry === "drop") {
+        observed = await dropSceneAndUndoAtFirstUpdate(
+          file,
+          "ellipse",
+          observe,
+          true,
+        );
+      } else {
+        if (entry === "library") {
+          await API.drop([
+            {
+              kind: "string",
+              type: MIME_TYPES.excalidrawlib,
+              value: serializeLibraryAsJSON([
+                {
+                  id: "bound-shape-item",
+                  status: "unpublished",
+                  created: 0,
+                  elements,
+                },
+              ]),
+            },
+          ]);
+        } else {
+          const doc = h.app.ownerDocument;
+          const canvas = GlobalTestState.interactiveCanvas;
+          // Route the paste to the canvas without blurring the draft before
+          // the clipboard insertion has a chance to submit it.
+          const focus = vi
+            .spyOn(doc, "activeElement", "get")
+            .mockReturnValue(canvas);
+          const hitTest = Object.getOwnPropertyDescriptor(
+            doc,
+            "elementFromPoint",
+          );
+          Object.defineProperty(doc, "elementFromPoint", {
+            configurable: true,
+            value: () => canvas,
+          });
+          try {
+            await act(() =>
+              h.app.clipboard.pasteFromClipboard(
+                createPasteEvent({
+                  types: {
+                    "text/plain": serializeAsClipboardJSON({
+                      elements,
+                      files: null,
+                    }),
+                  },
+                }),
+              ),
+            );
+          } finally {
+            focus.mockRestore();
+            if (hitTest) {
+              Object.defineProperty(doc, "elementFromPoint", hitTest);
+            } else {
+              Reflect.deleteProperty(doc, "elementFromPoint");
+            }
+          }
+        }
+        await waitFor(() =>
+          expect(h.app.scene.getNonDeletedElement(insertedShape)).toBeTruthy(),
+        );
+        observed = observe();
+        Keyboard.undo();
+      }
+      const undone = observeBoth(inspect);
+      Keyboard.redo();
+      const redone = observeBoth(inspect);
+
+      expect(approve).toHaveBeenCalledTimes(1);
+      expect(hostApplied).toBe(true);
+      expect(observed.editing).toBeNull();
+      expect(observed.depth).toBe(depth + 2);
+      expect(observed.selected).toBe(true);
+      const host = {
+        order:
+          destination === "deleted anchor"
+            ? [a, b]
+            : removedTarget
+            ? [a, c]
+            : [a, c, b],
+        parent: destination === "C" ? c : removedTarget ? a : null,
+        owners: destination === "C" ? [c] : removedTarget ? [a] : [],
+        layerValid: true,
+        insertedBindingValid: true,
+      };
+      expectBoth(undone, host);
+      const expected = {
+        ...host,
+        parent: removedTarget ? null : host.parent,
+        owners: removedTarget ? [] : host.owners,
+        order:
+          destination === "deleted anchor"
+            ? [a, insertedShape, b, insertedPeer]
+            : removedTarget
+            ? [a, insertedShape, insertedPeer, c]
+            : [a, c, insertedShape, insertedPeer, b],
+      };
+      expectBoth(observed.result, expected);
+      expectBoth(redone, expected);
+      const replay = new Map(baseline);
+      const stages = observed.increments.map(({ change, type }) => {
+        for (const element of Object.values(change.elements)) {
+          replay.set(element.id, element);
+        }
+        const stage = inspect(
+          matrixOrderByFractionalIndex([...replay.values()]),
+        );
+        expect(stage.owners).toEqual(stage.parent ? [stage.parent] : []);
+        expect(stage.layerValid).toBe(true);
+        expect(stage.insertedBindingValid).toBe(true);
+        return { ...stage, type };
+      });
+      expect(stages).toContainEqual({ ...host, type: "ephemeral" });
+      expect(stages.at(-1)).toEqual({ ...expected, type: "durable" });
+      Keyboard.undo();
+      Keyboard.undo();
+      expect(h.app.scene.getNonDeletedElement(draftId)).toBeNull();
+      expectBoth(observeBoth(inspect), host);
+    },
+  );
 
   it.each(["independent", "cyclic", "deleted anchor"] as const)(
     "preserves placement when onDuplicate and the later callback produce %s changes",

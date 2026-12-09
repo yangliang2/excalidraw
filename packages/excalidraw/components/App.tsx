@@ -223,6 +223,7 @@ import {
 import type { GlobalPoint, LocalPoint } from "@excalidraw/math";
 
 import type {
+  BoundElement,
   ExcalidrawElement,
   ExcalidrawFreeDrawElement,
   ExcalidrawGenericElement,
@@ -5531,159 +5532,52 @@ class App extends React.Component<AppProps, AppState> {
       }
     }
 
-    // Insert each approved run at its original boundary. Deleted elements
-    // cannot anchor a run, but their neighbors still describe that boundary.
+    // Locate runs against the same host-ordered skeleton. If anchors cross,
+    // later runs share the earlier gap instead of overtaking preceding runs.
+    const hostPositions = new Map(next.map(({ id }, index) => [id, index]));
+    const additionsByGap = new Map<number, ExcalidrawElement[]>();
     let run: ExcalidrawElement[] = [];
+    let gap = 0;
+    let preceding = -1;
     let leadingRun = false;
-    let preceding: string | undefined;
-    const insertRun = (following?: string) => {
+    const insertRun = (following = preceding + 1) => {
       if (!run.length) {
         return;
       }
-      const successor = next.findIndex(({ id }) => id === following);
-      const predecessor = next.findIndex(({ id }) => id === preceding);
-      const index = leadingRun
-        ? 0
-        : successor >= 0
-        ? successor
-        : predecessor + 1;
-      next.splice(index, 0, ...run);
+      gap = leadingRun ? 0 : Math.max(gap, following);
+      const additions = additionsByGap.get(gap) ?? [];
+      for (const element of run) {
+        additions.push(element);
+      }
+      additionsByGap.set(gap, additions);
       run = [];
       leadingRun = false;
     };
     for (const [index, element] of approved.entries()) {
       if (!beforeById.has(element.id) && !nextById.has(element.id)) {
-        const addition = { ...element };
-        movedIds.add(addition.id);
-        run.push(addition);
-        // A leading run stays ahead of host-reordered elements.
+        movedIds.add(element.id);
+        run.push(element);
         leadingRun ||= index === 0;
       } else if (nextById.get(element.id)?.isDeleted === false) {
-        insertRun(element.id);
-        preceding = element.id;
+        const following = hostPositions.get(element.id)!;
+        insertRun(following);
+        preceding = following;
       }
     }
     insertRun();
+    const ordered = next.flatMap((element, index) => [
+      ...(additionsByGap.get(index) ?? []),
+      element,
+    ]);
+    ordered.push(...(additionsByGap.get(next.length) ?? []));
 
-    const finalById = arrayToMap(next);
-    const isMissing = (id: string) =>
-      (beforeById.has(id) || approvedById.has(id)) &&
-      finalById.get(id)?.isDeleted !== false;
-    const affectedArrows = new Set<string>();
-    const valid = next.map((element): ExcalidrawElement => {
-      if (element.isDeleted) {
-        return element;
-      }
-      const updates: Mutable<ElementUpdate<ExcalidrawElement>> = {};
-      if (element.frameId) {
-        const frame = finalById.get(element.frameId);
-        if (
-          isMissing(element.frameId) ||
-          (frame && !isFrameLikeElement(frame))
-        ) {
-          updates.frameId = null;
-        }
-      }
-      if (element.boundElements?.some(({ id }) => isMissing(id))) {
-        updates.boundElements = element.boundElements.filter(
-          ({ id }) => !isMissing(id),
-        );
-      }
-      if (
-        isTextElement(element) &&
-        element.containerId &&
-        isMissing(element.containerId)
-      ) {
-        Object.assign(updates, { containerId: null });
-      }
-      if (isArrowElement(element)) {
-        const before = beforeById.get(element.id);
-        if (
-          !before ||
-          !isArrowElement(before) ||
-          hasElementFieldChange(before.startBinding, element.startBinding) ||
-          hasElementFieldChange(before.endBinding, element.endBinding) ||
-          [element.startBinding, element.endBinding].some(
-            (binding) => binding && isMissing(binding.elementId),
-          )
-        ) {
-          affectedArrows.add(element.id);
-        }
-      }
-      const before = beforeById.get(element.id)?.boundElements;
-      const after = element.boundElements;
-      if (hasElementFieldChange(before, after)) {
-        const arrowIds = (
-          bindings: ExcalidrawElement["boundElements"] | undefined,
-        ) =>
-          new Set(
-            bindings
-              ?.filter(({ type }) => type === "arrow")
-              .map(({ id }) => id),
-          );
-        const previousIds = arrowIds(before);
-        const currentIds = arrowIds(after);
-        for (const id of previousIds) {
-          if (!currentIds.has(id)) {
-            affectedArrows.add(id);
-          }
-        }
-        for (const id of currentIds) {
-          if (!previousIds.has(id)) {
-            affectedArrows.add(id);
-          }
-        }
-      }
-      return Object.assign({}, element, updates);
-    });
-
-    const validById = arrayToMap(valid);
-    const arrowsByTarget = new Map<string, Set<string>>();
-    for (const arrow of valid) {
-      if (
-        !arrow.isDeleted &&
-        isArrowElement(arrow) &&
-        affectedArrows.has(arrow.id)
-      ) {
-        const validateBinding = (binding: typeof arrow.startBinding) => {
-          const target = binding && validById.get(binding.elementId);
-          if (!target || target.isDeleted || !isBindableElement(target)) {
-            return null;
-          }
-          const arrows = arrowsByTarget.get(target.id) ?? new Set<string>();
-          arrows.add(arrow.id);
-          arrowsByTarget.set(target.id, arrows);
-          return binding;
-        };
-        Object.assign(arrow, {
-          startBinding: validateBinding(arrow.startBinding),
-          endBinding: validateBinding(arrow.endBinding),
-        });
-      }
-    }
-    const consistent = valid.map((element) => {
-      const expected = arrowsByTarget.get(element.id);
-      if (
-        element.isDeleted ||
-        (!expected &&
-          !element.boundElements?.some(
-            ({ type, id }) => type === "arrow" && affectedArrows.has(id),
-          ))
-      ) {
-        return { ...element };
-      }
-      const missing = new Set(expected);
-      const bindings =
-        element.boundElements?.filter(
-          ({ type, id }) =>
-            type !== "arrow" || !affectedArrows.has(id) || missing.delete(id),
-        ) ?? [];
-      for (const id of missing) {
-        bindings.push({ type: "arrow", id });
-      }
-      return { ...element, boundElements: bindings };
-    });
-
+    const consistent = this.reconcileInsertionBindings(
+      ordered,
+      beforeById,
+      approvedById,
+      latestById,
+      movedIds,
+    );
     const moved = arrayToMap(consistent.filter(({ id }) => movedIds.has(id)));
     return syncMovedIndices(consistent, moved).map((element) => {
       const live = latestById.get(element.id);
@@ -5704,6 +5598,185 @@ class App extends React.Component<AppProps, AppState> {
         true,
       );
     });
+  }
+
+  private reconcileInsertionBindings(
+    elements: readonly ExcalidrawElement[],
+    beforeById: ReadonlyMap<string, ExcalidrawElement>,
+    approvedById: ReadonlyMap<string, ExcalidrawElement>,
+    latestById: ReadonlyMap<string, ExcalidrawElement>,
+    movedIds: Set<string>,
+  ) {
+    const byId = arrayToMap(elements);
+    const positions = new Map(elements.map(({ id }, index) => [id, index]));
+    const affected = { arrow: new Set<string>(), text: new Set<string>() };
+    const collectChangedReferences = (
+      previous: ExcalidrawElement["boundElements"],
+      current: ExcalidrawElement["boundElements"],
+    ) => {
+      if (!hasElementFieldChange(previous, current)) {
+        return;
+      }
+      for (const type of ["arrow", "text"] as const) {
+        const counts = new Map<string, number>();
+        for (const [bindings, direction] of [
+          [previous, -1],
+          [current, 1],
+        ] as const) {
+          for (const binding of bindings ?? []) {
+            if (binding.type === type) {
+              counts.set(binding.id, (counts.get(binding.id) ?? 0) + direction);
+            }
+          }
+        }
+        for (const [id, count] of counts) {
+          if (count) {
+            affected[type].add(id);
+          }
+        }
+      }
+    };
+    const activeReferences = (element: ExcalidrawElement | undefined) =>
+      !element || element.isDeleted ? null : element.boundElements;
+    for (const scene of [approvedById, latestById, byId]) {
+      for (const id of new Set([...beforeById.keys(), ...scene.keys()])) {
+        collectChangedReferences(
+          activeReferences(beforeById.get(id)),
+          activeReferences(scene.get(id)),
+        );
+      }
+    }
+
+    const expected = new Map<string, Map<string, BoundElement>>();
+    const addReference = (
+      target: string,
+      id: string,
+      type: BoundElement["type"],
+    ) => {
+      const references =
+        expected.get(target) ?? new Map<string, BoundElement>();
+      references.set(id, { id, type });
+      expected.set(target, references);
+    };
+    const labelsAfterContainer = new Map<string, string[]>();
+    const relocatedLabels = new Set<string>();
+    const valid = elements.map((element): ExcalidrawElement => {
+      const next = { ...element };
+      if (next.isDeleted) {
+        return next;
+      }
+      const before = beforeById.get(next.id);
+      if (next.frameId) {
+        const frame = byId.get(next.frameId);
+        const knownFrame =
+          frame ||
+          beforeById.has(next.frameId) ||
+          approvedById.has(next.frameId);
+        if (
+          knownFrame &&
+          (!frame || frame.isDeleted || !isFrameLikeElement(frame))
+        ) {
+          Object.assign(next, { frameId: null });
+        }
+      }
+      if (isTextElement(next)) {
+        const container = next.containerId ? byId.get(next.containerId) : null;
+        const validContainer =
+          container &&
+          !container.isDeleted &&
+          isTextBindableContainer(container);
+        const outOfOrder =
+          validContainer &&
+          positions.get(container.id)! > positions.get(next.id)!;
+        if (
+          affected.text.has(next.id) ||
+          !before ||
+          !isTextElement(before) ||
+          before.containerId !== next.containerId ||
+          (next.containerId && !validContainer) ||
+          outOfOrder
+        ) {
+          affected.text.add(next.id);
+          if (validContainer) {
+            addReference(container.id, next.id, "text");
+          } else {
+            Object.assign(next, { containerId: null });
+          }
+        }
+        if (outOfOrder) {
+          const labels = labelsAfterContainer.get(container.id) ?? [];
+          labels.push(next.id);
+          labelsAfterContainer.set(container.id, labels);
+          relocatedLabels.add(next.id);
+          movedIds.add(next.id);
+        }
+      }
+      if (isArrowElement(next)) {
+        const isValidTarget = (binding: typeof next.startBinding) => {
+          const target = binding && byId.get(binding.elementId);
+          return target && !target.isDeleted && isBindableElement(target);
+        };
+        if (
+          affected.arrow.has(next.id) ||
+          !before ||
+          !isArrowElement(before) ||
+          hasElementFieldChange(before.startBinding, next.startBinding) ||
+          hasElementFieldChange(before.endBinding, next.endBinding) ||
+          [next.startBinding, next.endBinding].some(
+            (binding) => binding && !isValidTarget(binding),
+          )
+        ) {
+          affected.arrow.add(next.id);
+          const validateBinding = (binding: typeof next.startBinding) => {
+            if (!binding || !isValidTarget(binding)) {
+              return null;
+            }
+            addReference(binding.elementId, next.id, "arrow");
+            return binding;
+          };
+          Object.assign(next, {
+            startBinding: validateBinding(next.startBinding),
+            endBinding: validateBinding(next.endBinding),
+          });
+        }
+      }
+      return next;
+    });
+
+    const consistent = valid.map((element): ExcalidrawElement => {
+      const required = expected.get(element.id);
+      const bindings = element.boundElements?.filter(({ type, id }) => {
+        const target = byId.get(id);
+        if (
+          (beforeById.has(id) || approvedById.has(id) || target) &&
+          (!target || target.isDeleted)
+        ) {
+          return false;
+        }
+        if (!affected[type].has(id)) {
+          return true;
+        }
+        return required?.get(id)?.type === type && required.delete(id);
+      });
+      if (element.isDeleted || (!bindings && !required)) {
+        return element;
+      }
+      return {
+        ...element,
+        boundElements: [...(bindings ?? []), ...(required?.values() ?? [])],
+      };
+    });
+    const consistentById = arrayToMap(consistent);
+    return consistent.flatMap((element) =>
+      relocatedLabels.has(element.id)
+        ? []
+        : [
+            element,
+            ...(labelsAfterContainer.get(element.id) ?? []).map(
+              (id) => consistentById.get(id)!,
+            ),
+          ],
+    );
   }
 
   private applyPastedOrLibraryElements(

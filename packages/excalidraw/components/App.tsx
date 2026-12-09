@@ -185,6 +185,7 @@ import {
   getSelectedGroupIds,
   syncInvalidIndices,
   syncInvalidIndicesImmutable,
+  syncMovedIndices,
   excludeElementsInFramesFromSelection,
   makeNextSelectedElementIds,
   getCursorForResizingElement,
@@ -3257,6 +3258,60 @@ class App extends React.Component<AppProps, AppState> {
     return { current, updates };
   }
 
+  private recordHostLabelRevision(
+    draft: NonNullable<AppText["newShapeLabelDraft"]>,
+    visible: ExcalidrawTextElement,
+    incoming: ExcalidrawTextElement,
+    confirmNonemptyDraft = false,
+  ) {
+    const committed = this.store.snapshot.elements.get(incoming.id);
+    const previous =
+      draft.hostLabel ??
+      (committed && isTextElement(committed) && !committed.isDeleted
+        ? committed
+        : undefined);
+    // Layout and wrapped text can change as a side effect of local editing.
+    const authoredKeys = Delta.getDifferences(visible, incoming, true).filter(
+      (key): key is keyof ExcalidrawTextElement =>
+        !isElementVersionField(key) &&
+        !["x", "y", "width", "height", "text", "index"].includes(key) &&
+        hasElementFieldChange(
+          visible[key as keyof ExcalidrawTextElement],
+          incoming[key as keyof ExcalidrawTextElement],
+        ),
+    );
+    const bodyChanged = authoredKeys.includes("originalText");
+    if (!authoredKeys.length) {
+      return previous?.originalText === incoming.originalText
+        ? previous
+        : undefined;
+    }
+    if (
+      !previous &&
+      !(incoming.originalText.trim() && (bodyChanged || confirmNonemptyDraft))
+    ) {
+      return undefined;
+    }
+
+    const revision = { ...(previous ?? incoming) };
+    for (const key of authoredKeys) {
+      Object.assign(revision, { [key]: incoming[key] });
+    }
+    if (bodyChanged) {
+      revision.text =
+        visible.text === incoming.text ? incoming.originalText : incoming.text;
+      revision.x = incoming.x;
+      revision.y = incoming.y;
+      revision.width = incoming.width;
+      revision.height = incoming.height;
+    }
+
+    draft.hostLabel = deepCopyElement(
+      newElementWith(revision, { version: incoming.version }, true),
+    );
+    return draft.hostLabel;
+  }
+
   private scheduleDraftSceneUpdate(
     { current, updates }: ReturnType<App["trackActionAppState"]>,
     action?: CaptureUpdateActionType,
@@ -3266,7 +3321,7 @@ class App extends React.Component<AppProps, AppState> {
     const draft = this.text.newShapeLabelDraft;
     const labelId = hostOwnsLabel ? undefined : draft?.labelId;
     let change: StoreChange = { elements: {}, appState: {} };
-    let capturesLabelRevision = false;
+    let hostLabelRevision: ExcalidrawTextElement | undefined;
     const elementPatches = new Map<
       string,
       { element: OrderedExcalidrawElement; versionIncrement: number }
@@ -3298,23 +3353,13 @@ class App extends React.Component<AppProps, AppState> {
           visibleLabel &&
           isTextElement(visibleLabel)
         ) {
-          // Position, size and wrapped text are derived by the bound editor.
-          // Authored changes (including clearing the body) belong to the host.
-          // A version-only echo of editor input does not publish that input.
-          const authoredFieldsChangedFrom = (previous: ExcalidrawTextElement) =>
-            hasElementContentChange(previous, {
-              ...label,
-              x: previous.x,
-              y: previous.y,
-              width: previous.width,
-              height: previous.height,
-              text: previous.text,
-            });
-          if (authoredFieldsChangedFrom(visibleLabel)) {
-            draft.hostLabel = deepCopyElement(label);
-          }
-          capturesLabelRevision =
-            !!draft.hostLabel && !authoredFieldsChangedFrom(draft.hostLabel);
+          hostLabelRevision = this.recordHostLabelRevision(
+            draft,
+            visibleLabel,
+            label,
+            action === CaptureUpdateAction.NEVER ||
+              action === CaptureUpdateAction.IMMEDIATELY,
+          );
         }
         const relatedIds = new Set<string>();
         for (const binding of normalized?.get(draft.containerId)
@@ -3401,10 +3446,8 @@ class App extends React.Component<AppProps, AppState> {
           ? committed.elements.get(labelId)
           : undefined;
         const capturesHostLabel =
-          capturesLabelRevision ||
-          (committedLabel && !committedLabel.isDeleted);
-        const draftLabelId =
-          capturesLabelRevision || committedLabel ? undefined : labelId;
+          hostLabelRevision || (committedLabel && !committedLabel.isDeleted);
+        const draftLabelId = capturesHostLabel ? undefined : labelId;
         const projectLabelBinding = (container: OrderedExcalidrawElement) => {
           const bindings = container.boundElements;
           if (!labelId || !capturesHostLabel) {
@@ -3426,10 +3469,26 @@ class App extends React.Component<AppProps, AppState> {
             elements[id] = element;
             continue;
           }
-          if (
-            id === draftLabelId ||
-            (id === labelId && !element.isDeleted && !capturesLabelRevision)
-          ) {
+          if (id === labelId && !element.isDeleted) {
+            if (
+              hostLabelRevision &&
+              (!committedLabel ||
+                hasElementContentChange(committedLabel, hostLabelRevision))
+            ) {
+              elements[id] = newElementWith(
+                { ...hostLabelRevision, index: element.index },
+                {
+                  version: Math.max(
+                    hostLabelRevision.version,
+                    (committedLabel?.version ?? 0) + 1,
+                  ),
+                },
+                true,
+              );
+            }
+            continue;
+          }
+          if (id === draftLabelId) {
             continue;
           }
           const before = committed.elements.get(id);
@@ -5299,6 +5358,16 @@ class App extends React.Component<AppProps, AppState> {
         ? this.viewport.lastPosition.y
         : this.state.height / 2 + this.state.offsetTop;
 
+    const { editingTextElement } = this.state;
+    const submitLabel =
+      editingTextElement &&
+      this.text.isEditingNewShapeLabel(editingTextElement.id)
+        ? this.text.textWysiwygSubmitHandler
+        : null;
+    const beforeInsertion = submitLabel
+      ? this.scene.getElementsIncludingDeleted().map(deepCopyElement)
+      : null;
+
     const duplication = this.duplicate.duplicateAtSceneCoords(
       elements,
       viewportCoordsToSceneCoords({ clientX, clientY }, this.state),
@@ -5312,60 +5381,16 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
-    const { duplicatedElements } = duplication;
-    let { nextElements } = duplication;
-    const { editingTextElement } = this.state;
-    const submitLabel =
-      editingTextElement &&
-      this.text.isEditingNewShapeLabel(editingTextElement.id)
-        ? this.text.textWysiwygSubmitHandler
-        : null;
-    if (submitLabel) {
-      // Submit only after the host accepts insertion. Keep the approved order
-      // and incorporate submission changes into any existing elements that
-      // the host returned as new objects.
-      const replacedElements = new Map<string, ExcalidrawElement>();
-      for (const element of nextElements) {
-        const current = this.scene.getElement(element.id);
-        if (current && current !== element) {
-          replacedElements.set(element.id, { ...current });
-        }
-      }
-
+    let { nextElements, duplicatedElements } = duplication;
+    if (submitLabel && beforeInsertion) {
+      const approved = nextElements.map(deepCopyElement);
+      const insertedIds = new Set(duplicatedElements.map(({ id }) => id));
       submitLabel();
-      nextElements = nextElements.map((element) => {
-        const submitted = this.scene.getElement(element.id);
-        if (!submitted || submitted === element) {
-          return element;
-        }
-
-        const beforeSubmit = replacedElements.get(element.id);
-        if (!beforeSubmit) {
-          return submitted;
-        }
-        if (beforeSubmit.version === submitted.version) {
-          return element;
-        }
-
-        const { deleted, inserted } = Delta.calculate(beforeSubmit, submitted);
-        Delta.diffArrays(deleted, inserted, "boundElements", ({ id }) => id);
-        const { boundElements, ...updates } = inserted;
-        return newElementWith(element, {
-          ...updates,
-          ...(boundElements?.length || deleted.boundElements?.length
-            ? {
-                boundElements: Delta.mergeArrays(
-                  element.boundElements,
-                  boundElements,
-                  deleted.boundElements,
-                  ({ id }) => id,
-                ),
-              }
-            : null),
-          version: Math.max(element.version, submitted.version) + 1,
-          versionNonce: undefined,
-        });
-      });
+      nextElements = this.rebaseApprovedInsertion(beforeInsertion, approved);
+      duplicatedElements = nextElements.filter(
+        (element): element is NonDeletedExcalidrawElement =>
+          !element.isDeleted && insertedIds.has(element.id),
+      );
     }
 
     const insert = () =>
@@ -5378,6 +5403,154 @@ class App extends React.Component<AppProps, AppState> {
       insert();
     }
   };
+
+  private rebaseApprovedInsertion(
+    beforeInsertion: readonly ExcalidrawElement[],
+    approved: readonly ExcalidrawElement[],
+  ) {
+    const beforeById = arrayToMap(beforeInsertion);
+    const approvedById = arrayToMap(approved);
+    const latest = this.scene.getElementsIncludingDeleted();
+    const next = latest.flatMap((live) => {
+      const before = beforeById.get(live.id);
+      const planned = approvedById.get(live.id);
+      if (!before || live.isDeleted) {
+        return [live];
+      }
+      if (!planned) {
+        return hasElementContentChange(before, live) ? [live] : [];
+      }
+
+      const updates: Mutable<ElementUpdate<ExcalidrawElement>> = {};
+      for (const key of Delta.getDifferences(before, planned, true)) {
+        const field = key as keyof ExcalidrawElement;
+        if (
+          isElementVersionField(key) ||
+          key === "index" ||
+          !hasElementFieldChange(before[field], planned[field])
+        ) {
+          continue;
+        }
+        if (key === "boundElements") {
+          updates.boundElements = mergeDraftBindings(
+            live.boundElements,
+            before.boundElements,
+            planned.boundElements,
+          );
+        } else if (!hasElementFieldChange(before[field], live[field])) {
+          Object.assign(updates, { [field]: planned[field] });
+        }
+      }
+      return [newElementWith<ExcalidrawElement>(live, updates)];
+    });
+
+    // Reorder the slots occupied by existing elements only if their relative
+    // order has not changed since approval. Host additions keep their slots.
+    const nextById = arrayToMap(next);
+    const shared = ({ id, isDeleted }: ExcalidrawElement) =>
+      !isDeleted &&
+      beforeById.has(id) &&
+      approvedById.has(id) &&
+      nextById.get(id)?.isDeleted === false;
+    const sharedBefore = beforeInsertion.filter(shared).map(({ id }) => id);
+    const sharedLatest = next.filter(shared).map(({ id }) => id);
+    const approvedOrder = approved.filter(shared);
+    const movedIds = new Set<string>();
+    if (
+      sharedLatest.length === sharedBefore.length &&
+      sharedLatest.every((id, index) => id === sharedBefore[index])
+    ) {
+      let slot = 0;
+      for (const [index, element] of next.entries()) {
+        if (shared(element)) {
+          const approvedId = approvedOrder[slot++].id;
+          if (approvedId !== element.id) {
+            next[index] = { ...nextById.get(approvedId)! };
+            movedIds.add(approvedId);
+          }
+        }
+      }
+    }
+
+    // Insert each approved run at its original boundary. Deleted elements
+    // cannot anchor a run, but their neighbors still describe that boundary.
+    let run: ExcalidrawElement[] = [];
+    let leadingRun = false;
+    let preceding: string | undefined;
+    const insertRun = (following?: string) => {
+      if (!run.length) {
+        return;
+      }
+      const successor = next.findIndex(({ id }) => id === following);
+      const predecessor = next.findIndex(({ id }) => id === preceding);
+      const index = leadingRun
+        ? 0
+        : successor >= 0
+        ? successor
+        : predecessor + 1;
+      next.splice(index, 0, ...run);
+      run = [];
+      leadingRun = false;
+    };
+    for (const [index, element] of approved.entries()) {
+      if (!beforeById.has(element.id) && !nextById.has(element.id)) {
+        const addition = { ...element };
+        movedIds.add(addition.id);
+        run.push(addition);
+        // A leading run stays ahead of host-reordered elements.
+        leadingRun ||= index === 0;
+      } else if (nextById.get(element.id)?.isDeleted === false) {
+        insertRun(element.id);
+        preceding = element.id;
+      }
+    }
+    insertRun();
+
+    const finalById = arrayToMap(next);
+    const isMissing = (id: string) =>
+      (beforeById.has(id) || approvedById.has(id)) &&
+      finalById.get(id)?.isDeleted !== false;
+    const valid = next.map((element) => {
+      if (element.isDeleted) {
+        return element;
+      }
+      const updates: Mutable<ElementUpdate<ExcalidrawElement>> = {};
+      if (element.frameId) {
+        const frame = finalById.get(element.frameId);
+        if (
+          isMissing(element.frameId) ||
+          (frame && !isFrameLikeElement(frame))
+        ) {
+          updates.frameId = null;
+        }
+      }
+      if (element.boundElements?.some(({ id }) => isMissing(id))) {
+        updates.boundElements = element.boundElements.filter(
+          ({ id }) => !isMissing(id),
+        );
+      }
+      if (
+        isTextElement(element) &&
+        element.containerId &&
+        isMissing(element.containerId)
+      ) {
+        Object.assign(updates, { containerId: null });
+      }
+      if (isArrowElement(element)) {
+        Object.assign(updates, {
+          ...(element.startBinding && isMissing(element.startBinding.elementId)
+            ? { startBinding: null }
+            : {}),
+          ...(element.endBinding && isMissing(element.endBinding.elementId)
+            ? { endBinding: null }
+            : {}),
+        });
+      }
+      return newElementWith(element, updates);
+    });
+    const moved = arrayToMap(valid.filter(({ id }) => movedIds.has(id)));
+    return syncMovedIndices(valid, moved);
+  }
 
   private applyPastedOrLibraryElements(
     nextElements: readonly ExcalidrawElement[],
@@ -5893,31 +6066,9 @@ class App extends React.Component<AppProps, AppState> {
         isDraftLabel &&
         isTextElement(before) &&
         isTextElement(live) &&
-        !live.isDeleted &&
-        hasElementContentChange(before, live)
+        !live.isDeleted
       ) {
-        const revision = { ...(draft.hostLabel ?? before) };
-        for (const key of Delta.getDifferences<ExcalidrawTextElement>(
-          before,
-          live,
-          true,
-        )) {
-          if (!isElementVersionField(key)) {
-            Object.assign(revision, {
-              [key]: live[key as keyof ExcalidrawTextElement],
-            });
-          }
-        }
-        draft.hostLabel = deepCopyElement(
-          newElementWith(
-            revision,
-            {
-              version: live.version,
-              versionNonce: live.versionNonce,
-            },
-            true,
-          ),
-        );
+        this.recordHostLabelRevision(draft, before, live);
       }
       if (informMutation) {
         this.scene.triggerUpdate();

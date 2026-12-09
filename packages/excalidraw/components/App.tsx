@@ -5647,6 +5647,87 @@ class App extends React.Component<AppProps, AppState> {
       }
     }
 
+    // The two proposals can assign different labels to the same text slot.
+    // Resolve ownership before rebuilding backlinks or moving bound labels.
+    const getTextContainer = (
+      label: ExcalidrawElement | undefined,
+      scene: ReadonlyMap<string, ExcalidrawElement>,
+    ) => {
+      if (
+        !label ||
+        label.isDeleted ||
+        !isTextElement(label) ||
+        !label.containerId
+      ) {
+        return null;
+      }
+      const container = scene.get(label.containerId);
+      return container &&
+        !container.isDeleted &&
+        isTextBindableContainer(container)
+        ? container
+        : null;
+    };
+    const textClaims = new Map<string, Set<string>>();
+    for (const label of elements) {
+      const container = getTextContainer(label, byId);
+      if (container && !textClaims.has(container.id)) {
+        textClaims.set(container.id, new Set());
+      }
+    }
+    for (const scene of [beforeById, approvedById, latestById, byId]) {
+      for (const label of scene.values()) {
+        const container = getTextContainer(label, scene);
+        if (container) {
+          textClaims.get(container.id)?.add(label.id);
+        }
+      }
+    }
+    const detachedLabels = new Set<string>();
+    for (const [containerId, claims] of textClaims) {
+      const ids = [...claims].sort();
+      const getClaims = (scene: ReadonlyMap<string, ExcalidrawElement>) =>
+        ids.filter(
+          (id) => getTextContainer(scene.get(id), scene)?.id === containerId,
+        );
+      const getOwner = (
+        scene: ReadonlyMap<string, ExcalidrawElement>,
+        candidates: readonly string[],
+      ) =>
+        scene
+          .get(containerId)
+          ?.boundElements?.find(
+            ({ type, id }) => type === "text" && candidates.includes(id),
+          )?.id ?? candidates[0];
+      const mergedClaims = getClaims(byId);
+      const before = getOwner(beforeById, getClaims(beforeById));
+      const approved = getOwner(approvedById, getClaims(approvedById));
+      const latest = getOwner(latestById, getClaims(latestById));
+      if (
+        before === approved &&
+        before === latest &&
+        !mergedClaims.some(
+          (id) =>
+            affected.text.has(id) ||
+            getTextContainer(beforeById.get(id), beforeById)?.id !==
+              containerId,
+        )
+      ) {
+        continue;
+      }
+      const preferred = latest !== before ? latest : approved;
+      const slotWasCleared = before !== undefined && preferred === undefined;
+      const owner = slotWasCleared
+        ? undefined
+        : mergedClaims.find((id) => id === preferred) ?? mergedClaims[0];
+      for (const id of mergedClaims) {
+        affected.text.add(id);
+        if (id !== owner) {
+          detachedLabels.add(id);
+        }
+      }
+    }
+
     const expected = new Map<string, Map<string, BoundElement>>();
     const addReference = (
       target: string,
@@ -5680,24 +5761,21 @@ class App extends React.Component<AppProps, AppState> {
         }
       }
       if (isTextElement(next)) {
-        const container = next.containerId ? byId.get(next.containerId) : null;
-        const validContainer =
-          container &&
-          !container.isDeleted &&
-          isTextBindableContainer(container);
+        const container = detachedLabels.has(next.id)
+          ? null
+          : getTextContainer(next, byId);
         const outOfOrder =
-          validContainer &&
-          positions.get(container.id)! > positions.get(next.id)!;
+          container && positions.get(container.id)! > positions.get(next.id)!;
         if (
           affected.text.has(next.id) ||
           !before ||
           !isTextElement(before) ||
           before.containerId !== next.containerId ||
-          (next.containerId && !validContainer) ||
+          (next.containerId && !container) ||
           outOfOrder
         ) {
           affected.text.add(next.id);
-          if (validContainer) {
+          if (container) {
             addReference(container.id, next.id, "text");
           } else {
             Object.assign(next, { containerId: null });

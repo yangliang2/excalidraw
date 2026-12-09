@@ -3355,4 +3355,213 @@ describe("concurrent insertion edits", () => {
       expectBoth(redone, hostUpdatesMetadata ? replacement : undefined);
     },
   );
+
+  it.each(["competing label", "cleared slot", "unchanged slot"] as const)(
+    "honors the container text slot during insertion (%s)",
+    async (scenario) => {
+      let target = "";
+      let neighbor = "";
+      let draftId = "";
+      let hostApplied = false;
+      const original = API.createElement({
+        type: "text",
+        text: "Existing or later label",
+        x: 540,
+        y: 260,
+      });
+      const approved = newElementWith(
+        API.createElement({
+          type: "text",
+          text: "Approved label",
+          x: 630,
+          y: 260,
+        }),
+        { customData: { owner: "approval" } },
+      );
+      const setOwner = (
+        elements: readonly ExcalidrawElement[],
+        owner: string | null,
+      ) =>
+        elements.map((el) => {
+          if (el.id === target) {
+            const arrows = (el.boundElements ?? []).filter(
+              ({ type }) => type === "arrow",
+            );
+            return newElementWith(el, {
+              boundElements: owner
+                ? [...arrows, { id: owner, type: "text" }]
+                : arrows,
+            });
+          }
+          if (
+            el.type === "text" &&
+            [original.id, approved.id].includes(el.id)
+          ) {
+            return newElementWith(el, {
+              containerId: el.id === owner ? target : null,
+            });
+          }
+          return el;
+        });
+      const initialOwner = scenario === "competing label" ? null : original.id;
+      const hostOwner = scenario === "cleared slot" ? null : original.id;
+      const onIncrement = vi.fn<(increment: StoreIncrement) => void>();
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally
+          onIncrement={onIncrement}
+          onDuplicate={(elements) => setOwner(elements, approved.id)}
+          onChange={(elements, state) => {
+            if (
+              hostApplied ||
+              !triggerDuringSubmit(elements, state.editingTextElement, draftId)
+            ) {
+              return;
+            }
+            hostApplied = true;
+            const reordered = swap(
+              setOwner(elements, hostOwner).map((el) => ({ ...el })),
+              target,
+              neighbor,
+            );
+            h.app.api.updateScene({
+              elements: matrixSyncMovedIndices(
+                reordered,
+                new Map(
+                  reordered
+                    .filter(({ id }) => id === target || id === neighbor)
+                    .map((el) => [el.id, el]),
+                ),
+              ),
+              captureUpdate: CaptureUpdateAction.NEVER,
+            });
+          }}
+        />,
+      );
+      target = addShape(550).id;
+      neighbor = addShape(650).id;
+      const arrow = API.createElement({
+        type: "arrow",
+        endBinding: {
+          elementId: target,
+          mode: "inside",
+          fixedPoint: [0.5, 0.5],
+        },
+      });
+      act(() =>
+        h.app.api.updateScene({
+          elements: setOwner(
+            [
+              ...h.app.scene.getElementsIncludingDeleted().map((el) =>
+                el.id === target
+                  ? newElementWith(el, {
+                      boundElements: [{ id: arrow.id, type: "arrow" }],
+                    })
+                  : el,
+              ),
+              original,
+              approved,
+              arrow,
+            ],
+            initialOwner,
+          ),
+          captureUpdate: CaptureUpdateAction.NEVER,
+        }),
+      );
+      const { editor } = await openEmptyLabel(10);
+      draftId = h.state.editingTextElement!.id;
+      updateTextEditor(editor, labelText);
+      const inspect = (elements: readonly ExcalidrawElement[]) => {
+        const live = elements.filter(({ isDeleted }) => !isDeleted);
+        const connector = live.find(({ id }) => id === arrow.id);
+        return {
+          order: live
+            .filter(({ id }) => id === target || id === neighbor)
+            .map(({ id }) => id),
+          end:
+            connector?.type === "arrow"
+              ? connector.endBinding?.elementId
+              : null,
+          owners: [original.id, approved.id].map((id) => {
+            const label = live.find((el) => el.id === id);
+            return label?.type === "text"
+              ? [label.containerId, label.originalText, label.customData]
+              : undefined;
+          }),
+          refs: live.find(({ id }) => id === target)?.boundElements ?? [],
+        };
+      };
+      const expected = (owner: string | null): ReturnType<typeof inspect> => ({
+        order: [neighbor, target],
+        end: target,
+        owners: [
+          [
+            owner === original.id ? target : null,
+            original.originalText,
+            undefined,
+          ],
+          [
+            owner === approved.id ? target : null,
+            approved.originalText,
+            approved.customData,
+          ],
+        ],
+        refs: [
+          { id: arrow.id, type: "arrow" },
+          ...(owner ? [{ id: owner, type: "text" as const }] : []),
+        ],
+      });
+      const baseline = h.store.snapshot.elements;
+      const depth = h.history.undoStack.length;
+      onIncrement.mockClear();
+      const inserted = await dropSceneAndUndoAtFirstUpdate(
+        ellipseSceneFile(),
+        "ellipse",
+        ({ id }) => ({
+          result: observeBoth(inspect),
+          depth: h.history.undoStack.length,
+          editing: h.state.editingTextElement,
+          selected: h.state.selectedElementIds[id],
+          increments: onIncrement.mock.calls.map(([increment]) => increment),
+        }),
+        true,
+      );
+      const undone = observeBoth(inspect);
+      Keyboard.redo();
+      const redone = observeBoth(inspect);
+      expect(hostApplied).toBe(true);
+      expect(inserted).toMatchObject({
+        depth: depth + 2,
+        editing: null,
+        selected: true,
+      });
+      const host = expected(hostOwner);
+      expectBoth(undone, host);
+      const finalOwner = initialOwner === hostOwner ? approved.id : hostOwner;
+      const final = expected(finalOwner);
+      expectBoth(inserted.result, final);
+      expectBoth(redone, final);
+
+      const replay = new Map(baseline);
+      const stages = inserted.increments.map(({ change, type }) => {
+        for (const element of Object.values(change.elements)) {
+          replay.set(element.id, element);
+        }
+        const stage = inspect(
+          matrixOrderByFractionalIndex([...replay.values()]),
+        );
+        expect(stage.refs.filter(({ type }) => type === "text")).toEqual(
+          [original, approved].flatMap(({ id }, index) =>
+            stage.owners[index]?.[0] === target ? [{ id, type: "text" }] : [],
+          ),
+        );
+        return { ...stage, type };
+      });
+      expect(stages.slice(0, -1)).toContainEqual({
+        ...host,
+        type: "ephemeral",
+      });
+      expect(stages.at(-1)).toEqual({ ...final, type: "durable" });
+    },
+  );
 });
